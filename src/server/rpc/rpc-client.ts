@@ -444,7 +444,9 @@ function priorityForMethod(method: string): SendPriority {
 }
 
 function priorityForResponseTo(method: string): SendPriority {
-  return method === "device.ota.transfer" || method === "ota.transfer"
+  return method === "device.ota.transfer" ||
+    method === "ota.transfer" ||
+    method === "spotify.image.fetch"
     ? "bulk"
     : "normal";
 }

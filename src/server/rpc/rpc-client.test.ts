@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { parseChunk } from "./chunking";
 import { decode, encode } from "./msgpack-codec";
 import type { RPCCallMessage } from "./protocol";
@@ -276,4 +277,80 @@ describe("RPCClient", () => {
     });
     client.cleanup();
   });
+
+  for (const preserveConnectionWireFormat of [true, false]) {
+    test(`finishes a small cover preview while a full cover is still sending (preserveConnectionWireFormat: ${preserveConnectionWireFormat})`, async () => {
+      const fullId = "00000000-0000-4000-8000-000000000002";
+      const previewId = "00000000-0000-4000-8000-000000000003";
+      const writes: Buffer[] = [];
+      let markFirstWriteStarted = () => {};
+      let releaseFirstWrite = () => {};
+      const firstWriteStarted = new Promise<void>((resolve) => {
+        markFirstWriteStarted = resolve;
+      });
+      const firstWriteGate = new Promise<void>((resolve) => {
+        releaseFirstWrite = resolve;
+      });
+      const client = new RPCClient("test", "base64-newline", {
+        preserveConnectionWireFormat,
+      });
+      client.setSocket({
+        async write(data) {
+          writes.push(Buffer.from(data));
+          if (writes.length === 1) {
+            markFirstWriteStarted();
+            await firstWriteGate;
+          }
+        },
+        end() {},
+      });
+      client.setDelegate({
+        async onCall(id) {
+          const size = id === fullId ? 44_000 : 3_000;
+          return { result: { data: randomBytes(size).toString("base64") } };
+        },
+        onEvent() {},
+        onError() {},
+        onDisconnect() {},
+      });
+      const fetchCover = (id: string) => {
+        const call: RPCCallMessage = {
+          type: "call",
+          id,
+          method: "spotify.image.fetch",
+          params: { url: `https://i.scdn.co/image/${id}` },
+        };
+        return client.handleIncomingData(
+          Buffer.from(`${encode(call).toString("base64")}\n`),
+        );
+      };
+
+      const fullSend = fetchCover(fullId);
+      await firstWriteStarted;
+      const previewSend = fetchCover(previewId);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      releaseFirstWrite();
+      await Promise.all([fullSend, previewSend]);
+
+      const messageIds = writes.map((write) => {
+        const parsed = parseChunk(
+          write.at(-1) === 0x0a
+            ? Buffer.from(write.toString().trim(), "base64")
+            : write,
+        );
+        if (parsed.status !== "success") throw new Error("expected valid chunk");
+        return parsed.envelope.messageId.toString();
+      });
+      const fullMessageId = messageIds[0];
+      if (!fullMessageId) throw new Error("expected full cover chunks");
+      const previewEnd = messageIds.reduce(
+        (last, id, index) => (id === fullMessageId ? last : index),
+        -1,
+      );
+      expect(previewEnd).toBeGreaterThan(0);
+      expect(previewEnd).toBeLessThan(10);
+      expect(messageIds.length).toBeGreaterThan(25);
+      client.cleanup();
+    });
+  }
 });
