@@ -56,6 +56,8 @@ export class RFCOMMServer {
         Name: new dbus.Variant("s", "Nocturne SPP"),
         Channel: new dbus.Variant("q", 1),
         AutoConnect: new dbus.Variant("b", true),
+        RequireAuthentication: new dbus.Variant("b", true),
+        RequireAuthorization: new dbus.Variant("b", true),
       };
 
       const DbusInterface = dbus.interface.Interface;

@@ -7,7 +7,16 @@ export async function api<T = any>(path: string, options?: RequestInit): Promise
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(text || `Request failed: ${res.status}`);
+    let message = text;
+    if (res.headers.get("content-type")?.includes("application/json")) {
+      try {
+        const data = JSON.parse(text);
+        if (typeof data?.error === "string") message = data.error;
+      } catch {
+        message = text;
+      }
+    }
+    throw new Error(message || `Request failed: ${res.status}`);
   }
   return res.json();
 }

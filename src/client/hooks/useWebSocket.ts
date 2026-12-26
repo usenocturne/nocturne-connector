@@ -22,7 +22,7 @@ export function useWsConnection() {
 export function useAutoRefresh(topics: string[], refreshFn: () => void) {
   useEffect(() => {
     connectWebSocket();
-    const unsubs = topics.map((topic) =>
+    const unsubs = [...topics, "ws.reconnected"].map((topic) =>
       subscribe(topic, () => refreshFn())
     );
     return () => unsubs.forEach((u) => u());

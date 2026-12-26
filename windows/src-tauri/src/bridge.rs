@@ -210,12 +210,6 @@ impl BridgeServer {
                         generation = request.generation;
                     }
                     let authorized = request.token == *self.token && request.generation == generation;
-                    log_bridge(&format!(
-                        "Bridge request received method={} authenticated={} request_generation={} expected_generation={generation}",
-                        request.method,
-                        authenticated,
-                        request.generation,
-                    ));
                     if !authorized {
                         log_bridge(&format!(
                             "Rejected bridge request method={} authenticated={} token_matches={} request_generation={} expected_generation={generation}",
@@ -243,9 +237,7 @@ impl BridgeServer {
                     let bridge = self.clone();
                     let responses = responses.clone();
                     tokio::spawn(async move {
-                        let method = request.method.clone();
                         let response = bridge.dispatch(request, generation).await;
-                        log_bridge(&format!("Bridge request completed method={method}"));
                         let _ = responses.send(response);
                     });
                 }
@@ -345,24 +337,35 @@ impl BridgeServer {
     }
 }
 
-fn log_bridge(message: &str) {
+const LOG_LIMIT: u64 = 5 * 1024 * 1024;
+
+pub(crate) fn log_bridge(message: &str) {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Nocturne")
         .join("Connector")
         .join("logs");
-    if fs::create_dir_all(&base).is_err() {
-        return;
+    if let Err(error) = append_log(&base, message) {
+        eprintln!("Unable to append host log: {error}");
     }
-    let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(base.join("host.log"))
-    else {
-        return;
-    };
-    let _ = writeln!(file, "{message}");
+}
+
+fn append_log(base: &std::path::Path, message: &str) -> io::Result<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK
+        .lock()
+        .map_err(|_| io::Error::other("host log lock poisoned"))?;
+    fs::create_dir_all(base)?;
+    let path = base.join("host.log");
+    if path
+        .metadata()
+        .is_ok_and(|metadata| metadata.len() >= LOG_LIMIT)
+    {
+        fs::rename(&path, base.join("host.log.1"))?;
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{message}")
 }
 
 #[cfg(windows)]
@@ -487,6 +490,29 @@ async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn rotates_full_host_logs_and_keeps_recent_messages() {
+        let base = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let path = base.join("host.log");
+        for message in ["first", "second"] {
+            append_log(&base, "previous").unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(LOG_LIMIT)
+                .unwrap();
+            append_log(&base, message).unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().len(), message.len() as u64 + 1);
+            assert_eq!(fs::read_to_string(&path).unwrap().trim(), message);
+            assert_eq!(
+                fs::metadata(base.join("host.log.1")).unwrap().len(),
+                LOG_LIMIT
+            );
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[tokio::test]
     async fn rejects_frames_larger_than_the_bridge_limit() {

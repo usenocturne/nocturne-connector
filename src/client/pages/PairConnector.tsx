@@ -58,11 +58,12 @@ export function PairConnectorForm({
     setSubmitting(true);
     setError(null);
     try {
-      const res = await post("/api/auth/pair", { code: display.trim() });
+      const res = await post<{ error?: string }>("/api/auth/pair", { code: display.trim() });
       if (res?.error) throw new Error(res.error);
       await refresh();
-    } catch (err: any) {
-      setError(err?.message ?? "Pairing failed");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Pairing failed");
+      void refresh();
     } finally {
       setSubmitting(false);
     }

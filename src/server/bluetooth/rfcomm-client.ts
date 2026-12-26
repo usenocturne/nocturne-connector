@@ -1,4 +1,4 @@
-import { dlopen, ptr } from "bun:ffi";
+import { dlopen, ptr, read, type Pointer } from "bun:ffi";
 import { read as fsRead, closeSync } from "fs";
 import { createLogger } from "../utils/logger";
 import { writeAllAsync } from "./async-fd-writer";
@@ -8,11 +8,39 @@ const log = createLogger("RFCOMMClient");
 const AF_BLUETOOTH = 31;
 const SOCK_STREAM = 1;
 const BTPROTO_RFCOMM = 3;
+const SOCK_NONBLOCK = 0x800;
+const EALREADY = 114;
+const EINPROGRESS = 115;
+const POLLOUT = 4;
+const POLLERR = 8;
+const POLLHUP = 16;
+const POLLNVAL = 32;
+const CONNECT_TIMEOUT_MS = 15_000;
+const SOL_SOCKET = 1;
+const SO_ERROR = 4;
+const F_SETFL = 4;
+const SHUT_RDWR = 2;
+
+interface SocketOps {
+  socket(family: number, type: number, protocol: number): number;
+  connect(fd: number, address: Pointer, size: number): number;
+  __errno_location(): Pointer | null;
+  poll(fds: Int32Array, count: number, timeout: number): number;
+  getsockopt(fd: number, level: number, name: number, value: Int32Array, length: Uint32Array): number;
+  fcntl(fd: number, command: number, flags: number): number;
+  shutdown(fd: number, how: number): number;
+  close(fd: number): number;
+}
 
 function openLibc() {
   return dlopen("libc.so.6", {
     socket: { args: ["i32", "i32", "i32"], returns: "i32" },
     connect: { args: ["i32", "ptr", "i32"], returns: "i32" },
+    __errno_location: { args: [], returns: "ptr" },
+    poll: { args: ["ptr", "usize", "i32"], returns: "i32" },
+    getsockopt: { args: ["i32", "i32", "i32", "ptr", "ptr"], returns: "i32" },
+    fcntl: { args: ["i32", "i32", "i32"], returns: "i32" },
+    shutdown: { args: ["i32", "i32"], returns: "i32" },
     close: { args: ["i32"], returns: "i32" },
   });
 }
@@ -35,7 +63,7 @@ interface ClientWriteState {
 }
 
 export class RFCOMMClient {
-  private readonly libc = openLibc();
+  constructor(private readonly sockets: SocketOps = openLibc().symbols) {}
   private fd: number = -1;
   private onData: ClientDataHandler | null = null;
   private onDisconnect: ClientDisconnectHandler | null = null;
@@ -66,15 +94,15 @@ export class RFCOMMClient {
       this.disconnect();
     }
 
-    this._generation++;
+    const generation = ++this._generation;
     const targetChannel = channel ?? 2;
     this._address = address;
 
     log.info(`Connecting RFCOMM to ${address} channel ${targetChannel}`);
 
-    const fd = this.libc.symbols.socket(
+    const fd = this.sockets.socket(
       AF_BLUETOOTH,
-      SOCK_STREAM,
+      SOCK_STREAM | SOCK_NONBLOCK,
       BTPROTO_RFCOMM
     );
     if (fd < 0) {
@@ -84,12 +112,22 @@ export class RFCOMMClient {
     const sockaddr = parseAddress(address);
     sockaddr[8] = targetChannel;
 
-    const ret = this.libc.symbols.connect(fd, ptr(sockaddr), 10);
-    if (ret < 0) {
-      this.libc.symbols.close(fd);
-      throw new Error(
-        `RFCOMM connect to ${address} channel ${targetChannel} failed (returned ${ret})`
-      );
+    try {
+      const errno = this.sockets.__errno_location();
+      if (!errno) throw new Error("Cannot read socket error");
+      if (this.sockets.connect(fd, ptr(sockaddr), sockaddr.length) < 0) {
+        const error = read.i32(errno);
+        if (error !== EINPROGRESS && error !== EALREADY) {
+          throw new Error(`connect errno ${error}`);
+        }
+        await this.waitForConnect(fd, errno, generation);
+      }
+      if (this.sockets.fcntl(fd, F_SETFL, 0) < 0) {
+        throw new Error(`restoring blocking I/O failed: ${read.i32(errno)}`);
+      }
+    } catch (error) {
+      this.sockets.close(fd);
+      throw new Error(`RFCOMM connect to ${address} channel ${targetChannel} failed: ${error}`, { cause: error });
     }
 
     this.fd = fd;
@@ -102,6 +140,30 @@ export class RFCOMMClient {
     log.info(`RFCOMM connected to ${address} channel ${targetChannel}, fd=${fd}`);
 
     this.startReadLoop(fd, address);
+  }
+
+  private async waitForConnect(fd: number, errno: Pointer, generation: number): Promise<void> {
+    const descriptor = new Int32Array([fd, POLLOUT]);
+    const deadline = performance.now() + CONNECT_TIMEOUT_MS;
+    while (true) {
+      const ready = this.sockets.poll(descriptor, 1, 0);
+      if (ready < 0) throw new Error(`poll errno ${read.i32(errno)}`);
+      if (ready > 0) break;
+      if (performance.now() >= deadline) throw new Error("connect timed out");
+      await Bun.sleep(25);
+      if (generation !== this._generation) throw new Error("cancelled");
+    }
+
+    const result = new Int32Array(1);
+    const length = new Uint32Array([result.byteLength]);
+    if (this.sockets.getsockopt(fd, SOL_SOCKET, SO_ERROR, result, length) < 0) {
+      throw new Error(`getsockopt errno ${read.i32(errno)}`);
+    }
+    if (result[0]) throw new Error(`connect errno ${result[0]}`);
+    const events = descriptor[1] >>> 16;
+    if (!(events & POLLOUT) || (events & (POLLERR | POLLHUP | POLLNVAL))) {
+      throw new Error(`socket not writable after connect (poll events ${events})`);
+    }
   }
 
   private startReadLoop(fd: number, address: string): void {
@@ -172,6 +234,9 @@ export class RFCOMMClient {
   disconnect(): void {
     this._generation++;
     if (this.fd >= 0) {
+      if (this.sockets.shutdown(this.fd, SHUT_RDWR) < 0) {
+        log.debug("RFCOMM shutdown failed, closing the descriptor");
+      }
       try {
         closeSync(this.fd);
       } catch (error) {

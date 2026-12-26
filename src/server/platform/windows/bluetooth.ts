@@ -196,14 +196,11 @@ export class WindowsPairingAgent implements PairingAgentLike {
         this.onPinDisplay?.(this._pendingPin);
       }),
       this.bridge.onEvent<HostPairingCancelledEvent>("bluetooth.pairing_cancelled", (event) => {
-        if (event.requestId && event.requestId !== this._pendingPin?.requestId) return;
+        if (event.requestId !== this._pendingPin?.requestId) return;
         this._pendingPin = null;
         this.onPairingCancelled?.(
           typeof event?.error === "string" ? event.error : undefined,
         );
-      }),
-      this.bridge.onEvent("bluetooth.pair_complete", () => {
-        this._pendingPin = null;
       }),
     );
   }
@@ -390,7 +387,7 @@ export class WindowsRFCOMMClient implements RFCOMMClientLike {
     await this.bridge.call(
       "rfcomm.client.disconnect",
       {},
-      { timeoutMs: 5_000, priority: true },
+      { timeoutMs: 5_000 },
     );
     this._connected = false;
   }

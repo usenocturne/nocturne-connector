@@ -1,4 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { Message, Variant } from "dbus-next";
 import { BlueZAdapter } from "./dbus-adapter";
 
 function discoveryFixture(errors: {
@@ -7,10 +9,12 @@ function discoveryFixture(errors: {
   stop?: Error;
 } = {}) {
   const adapter = new BlueZAdapter();
-  const state = { discovering: false, filterAttempts: 0 };
+  const state = { discovering: false, filterAttempts: 0, filter: {} };
+  Reflect.set(adapter, "dbus", { Variant });
   // Replace only the D-Bus boundary, without opening a real system bus.
   Reflect.set(adapter, "adapter", {
-    async SetDiscoveryFilter() {
+    async SetDiscoveryFilter(filter: object) {
+      state.filter = filter;
       state.filterAttempts++;
       if (errors.filter) throw errors.filter;
     },
@@ -65,4 +69,54 @@ describe("BlueZ discovery failure handling", () => {
     await expect(adapter.startDiscovery()).rejects.toThrow("Bluetooth adapter is unavailable");
     await adapter.stopDiscovery();
   });
+});
+
+test("the discovery filter marshals as a D-Bus variant dictionary", async () => {
+  const { adapter, state } = discoveryFixture();
+  await adapter.startDiscovery();
+  const message = new Message({
+    path: "/org/bluez/hci0", member: "SetDiscoveryFilter", signature: "a{sv}", body: [state.filter],
+  });
+  message.serial = 1;
+  const { marshallMessage } = require("dbus-next/lib/marshall-compat");
+  expect(() => marshallMessage(message)).not.toThrow();
+  expect(state.filter).toEqual({
+    Transport: new Variant("s", "auto"), DuplicateData: new Variant("b", true), RSSI: new Variant("n", -100),
+  });
+});
+
+test("removing a BlueZ device detaches its proxy even across in-flight lookups", async () => {
+  const manager = Object.assign(new EventEmitter(), { GetManagedObjects: async () => ({}) });
+  const first = new EventEmitter();
+  const late = new EventEmitter();
+  const current = new EventEmitter();
+  const proxies = [first, late, current];
+  const bus = {
+    async getProxyObject(_service: string, path: string) {
+      const props = path.startsWith("/org/bluez/hci0/dev_") ? proxies.shift() : { Set: async () => {} };
+      return { getInterface: () => path === "/" ? manager : props };
+    },
+  };
+  const dbus: { systemBus(): object } = await import("dbus-next");
+  const connect = spyOn(dbus, "systemBus").mockReturnValue(bus);
+  try {
+    const adapter = new BlueZAdapter();
+    await adapter.initialize();
+    const path = "/org/bluez/hci0/dev_AB";
+    const add = () => manager.emit("InterfacesAdded", path, { "org.bluez.Device1": {} });
+    const remove = () => manager.emit("InterfacesRemoved", path, ["org.bluez.Device1"]);
+    add();
+    await Promise.resolve();
+    expect(first.listenerCount("PropertiesChanged")).toBe(1);
+    remove();
+    add();
+    remove();
+    add();
+    await Promise.resolve();
+    expect(first.listenerCount("PropertiesChanged")).toBe(0);
+    expect(late.listenerCount("PropertiesChanged")).toBe(0);
+    expect(current.listenerCount("PropertiesChanged")).toBe(1);
+  } finally {
+    connect.mockRestore();
+  }
 });

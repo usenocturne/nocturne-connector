@@ -248,6 +248,44 @@ describe("Windows Bluetooth host adapters", () => {
     });
   });
 
+  test("a native completion before the confirm reply publishes the settled pairing state", async () => {
+    const bridge = new FakeHostBridge();
+    const service = createService(bridge);
+    await service.initialize();
+    const address = "30:E3:D6:00:B5:5F";
+    const reply = Promise.withResolvers<void>();
+    bridge.responses.set("bluetooth.pairing.confirm", reply.promise);
+    const requests: Array<PairingPinEvent | null> = [];
+    service.onEvent((event) => {
+      if (event === "devicePaired") requests.push(service.pendingPairingPin);
+    });
+    bridge.emit("bluetooth.pairing_request", { address, pin: "123456", requestId: "first" });
+    const confirmation = service.confirmPairing("first");
+    bridge.emit("bluetooth.pair_complete", { address });
+    expect(requests).toBeEmpty();
+    reply.resolve();
+    await confirmation;
+    await service.powerOff();
+    expect(requests).toEqual([null]);
+  });
+
+  test("late native pairing results cannot dismiss a new request for the same address", async () => {
+    const bridge = new FakeHostBridge();
+    const agent = new WindowsPairingAgent(bridge);
+    await agent.register();
+    const address = "30:E3:D6:00:B5:5F";
+    bridge.emit("bluetooth.pairing_request", { address, pin: "123456", requestId: "first" });
+    await agent.confirmPairing("first");
+    bridge.emit("bluetooth.pairing_request", { address, pin: "123457", requestId: "second" });
+
+    bridge.emit("bluetooth.pair_complete", { address });
+    expect(agent.pendingPin?.requestId).toBe("second");
+    bridge.emit("bluetooth.pairing_cancelled", { address, error: "Previous attempt failed" });
+    expect(agent.pendingPin?.requestId).toBe("second");
+    bridge.emit("bluetooth.pairing_cancelled", { address, requestId: "second" });
+    expect(agent.pendingPin).toBeNull();
+  });
+
   test("requires the current request and propagates bridge failures", async () => {
     const bridge = new FakeHostBridge();
     const agent = new WindowsPairingAgent(bridge);

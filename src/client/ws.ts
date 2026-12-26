@@ -32,11 +32,13 @@ export function connectWebSocket(): void {
   socket = new WebSocket(getWsUrl());
 
   socket.onopen = () => {
+    const reconnected = reconnectTimer !== null;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
     setConnected(true);
+    if (reconnected) dispatch("ws.reconnected", null);
   };
 
   socket.onmessage = (event) => {

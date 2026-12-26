@@ -6,7 +6,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::bridge::BridgeServer;
 
@@ -17,6 +17,14 @@ pub struct ManagedChild {
 }
 
 pub type ChildSlot = Arc<Mutex<Option<ManagedChild>>>;
+
+fn restart_delay_after_run(delay: Duration, ready: bool, elapsed: Duration) -> Duration {
+    if ready && elapsed >= Duration::from_secs(60) {
+        Duration::from_secs(1)
+    } else {
+        delay
+    }
+}
 
 pub fn supervise(
     bridge: BridgeServer,
@@ -29,8 +37,11 @@ pub fn supervise(
         let mut restart_delay = Duration::from_secs(1);
         while !shutting_down.load(Ordering::Acquire) {
             ready.store(false, Ordering::Release);
+            let started = Instant::now();
             let result = spawn_once(&bridge, &port, &ready, &child_slot);
-            if !ready.load(Ordering::Acquire) {
+            let was_ready = ready.load(Ordering::Acquire);
+            restart_delay = restart_delay_after_run(restart_delay, was_ready, started.elapsed());
+            if !was_ready {
                 // A pinned port another process took would fail every restart; let the next spawn pick a free one.
                 if let Ok(mut pinned) = port.lock() {
                     *pinned = None;
@@ -266,5 +277,27 @@ impl Drop for JobObject {
                 self.0 as *mut std::ffi::c_void,
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_backoff_resets_only_after_a_stable_run() {
+        let cap = Duration::from_secs(30);
+        assert_eq!(
+            restart_delay_after_run(cap, true, Duration::from_secs(3600)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            restart_delay_after_run(cap, true, Duration::from_secs(1)),
+            cap
+        );
+        assert_eq!(
+            restart_delay_after_run(cap, false, Duration::from_secs(3600)),
+            cap
+        );
     }
 }

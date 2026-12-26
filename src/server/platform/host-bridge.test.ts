@@ -5,6 +5,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { createServer, type Server, type Socket } from "node:net";
 import { HostBridge, HostBridgeError } from "./host-bridge";
+import { WindowsRFCOMMClient } from "./windows/bluetooth";
 
 const temporaryDirectories: string[] = [];
 const servers: Server[] = [];
@@ -107,6 +108,25 @@ describe("HostBridge", () => {
       name: "HostBridgeError",
       code: "reset",
     });
+  });
+
+  test("outbound disconnect uses the event pipe even with a pending write", async () => {
+    const peers = new Set<Socket>();
+    const harness = await createHarness((message, socket) => {
+      peers.add(socket);
+      const request = message as { id: number; generation: number; method: string };
+      if (request.method === "rfcomm.client.write") return;
+      socket.write(frame({ type: "response", id: request.id, generation: request.generation, result: {} }));
+    });
+    const bridge = new HostBridge(harness.path, "secret");
+    bridges.push(bridge);
+    const client = new WindowsRFCOMMClient(bridge);
+    await client.connect("30:E3:D6:00:B5:5F");
+    const write = client.write(new Uint8Array([1, 2, 3]));
+    await client.disconnect();
+    bridge.resetConnection();
+    await expect(write).rejects.toBeInstanceOf(HostBridgeError);
+    expect(peers.size).toBe(1);
   });
 
   test("sends priority control calls over a dedicated connection", async () => {

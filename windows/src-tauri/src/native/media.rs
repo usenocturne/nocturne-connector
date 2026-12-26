@@ -120,7 +120,7 @@ struct MediaInner {
     last_update_signature: Option<String>,
     timeline_anchor: Option<TimelineEmissionAnchor>,
     last_artwork: Option<Value>,
-    last_artwork_signature: Option<String>,
+    last_artwork_signature: Option<(u64, Instant)>,
     spotify_linked: bool,
     started: bool,
     enabled: bool,
@@ -373,7 +373,7 @@ impl WindowsMediaState {
             );
         }
 
-        let (generation, session_epoch, update) = self
+        let (generation, session_epoch, update, check_artwork) = self
             .inner
             .lock()
             .map(|mut inner| {
@@ -418,13 +418,17 @@ impl WindowsMediaState {
                     inner.generation,
                     inner.session_epoch,
                     changed.then_some(update),
+                    artwork_due(inner.last_artwork_signature.map(|(_, time)| time), now),
                 )
             })
-            .unwrap_or((0, 0, None));
+            .unwrap_or((0, 0, None, false));
         if let Some(update) = update {
             bridge.emit("media.now_playing.update", update);
         }
 
+        if !check_artwork {
+            return;
+        }
         let artwork = properties.Thumbnail().ok();
         if let Some(artwork) = artwork {
             if let Ok(stream_operation) = artwork.OpenReadAsync() {
@@ -450,6 +454,20 @@ impl WindowsMediaState {
                     if reader.ReadBytes(&mut bytes).is_err() {
                         return;
                     }
+                    let mut hasher = DefaultHasher::new();
+                    bytes.hash(&mut hasher);
+                    let signature = hasher.finish();
+                    if let Ok(mut inner) = self.inner.lock() {
+                        if inner.generation != generation || inner.session_epoch != session_epoch {
+                            return;
+                        }
+                        if let Some((previous, checked)) = &mut inner.last_artwork_signature {
+                            if *previous == signature {
+                                *checked = Instant::now();
+                                return;
+                            }
+                        }
+                    }
                     let Some(encoded) = encode_artwork(&bytes) else {
                         return;
                     };
@@ -457,14 +475,9 @@ impl WindowsMediaState {
                         .inner
                         .lock()
                         .map(|mut inner| {
-                            let mut hasher = DefaultHasher::new();
-                            encoded.hash(&mut hasher);
-                            let signature = format!("{generation}:{:016x}", hasher.finish());
                             if inner.current_track_key.as_deref() != Some(track_key.as_str())
                                 || inner.generation != generation
                                 || inner.session_epoch != session_epoch
-                                || inner.last_artwork_signature.as_deref()
-                                    == Some(signature.as_str())
                             {
                                 false
                             } else {
@@ -473,7 +486,7 @@ impl WindowsMediaState {
                                     "content_type": "image/jpeg",
                                     "media_generation": generation,
                                 });
-                                inner.last_artwork_signature = Some(signature);
+                                inner.last_artwork_signature = Some((signature, Instant::now()));
                                 inner.last_artwork = Some(data.clone());
                                 true
                             }
@@ -577,7 +590,7 @@ impl WindowsMediaState {
                 Ok(json!({ "status": "ok" }))
             }
             "media.get_volume" => {
-                let volume = read_volume_percent().unwrap_or(50);
+                let volume = read_volume_percent()?;
                 if let Ok(mut inner) = self.inner.lock() {
                     inner.volume_percent = Some(volume);
                 }
@@ -903,6 +916,10 @@ fn timeline_update_due(
     playing && age >= TIMELINE_REANCHOR_INTERVAL
 }
 
+fn artwork_due(last_check: Option<Instant>, now: Instant) -> bool {
+    last_check.is_none_or(|checked| now.duration_since(checked) >= Duration::from_secs(5))
+}
+
 fn encode_artwork(bytes: &[u8]) -> Option<String> {
     let image = image::load_from_memory(bytes).ok()?;
     let image =
@@ -962,6 +979,14 @@ fn step_volume(delta: f32) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artwork_checks_skip_timeline_polls_but_allow_replacement() {
+        let now = Instant::now();
+        assert!(artwork_due(None, now));
+        assert!(!artwork_due(Some(now), now + POLL_INTERVAL));
+        assert!(artwork_due(Some(now), now + Duration::from_secs(5)));
+    }
 
     const fn milliseconds(value: i64) -> i64 {
         value * HUNDRED_NS_PER_MILLISECOND

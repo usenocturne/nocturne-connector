@@ -1,5 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "crypto";
+import { existsSync } from "fs";
 import { mkdtemp, rm } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -14,7 +15,7 @@ import {
   type RFCOMMClientLike,
   type RFCOMMServerLike,
 } from "./services/bluetooth-service";
-import { CarThingOTAService } from "./services/car-thing-ota-service";
+import { CarThingOTAService, type CarThingAvailableUpdate } from "./services/car-thing-ota-service";
 
 const DEVICE_ADDRESS = "30:E3:D6:00:B5:5F";
 const PRIMARY_BYTES = Buffer.from("signed swu fixture");
@@ -182,6 +183,146 @@ function fakeBluetoothService(daemon: LoopbackDaemon): {
 }
 
 describe("NocturneManager Car Thing OTA", () => {
+  test("only a successful, explicitly empty catalog reports no updates", async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "nocturne-check-"));
+    const daemon = new LoopbackDaemon();
+    const bluetooth = fakeBluetoothService(daemon);
+    const cases = [
+      { status: 503, body: { update_available: false } },
+      { status: 206, body: { update_available: false } },
+      { status: 200, body: { error: "Invalid metadata" } },
+      { status: 200, body: { update_available: "false" } },
+      { status: 200, body: { update_available: true } },
+      { status: 200, body: { update_available: false } },
+    ];
+    let requests = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        const { body, status } = cases[requests++];
+        return Response.json(body, { status });
+      },
+    });
+    const manager = new NocturneManager({
+      bluetoothService: bluetooth.service,
+      carThingOtaService: new CarThingOTAService({ stateDir, serverUrl: server.url.origin }),
+    });
+    try {
+      await manager.initializeOffline();
+      await bluetooth.service.connect(DEVICE_ADDRESS);
+      for (const [index, { body, status }] of cases.entries()) {
+        await daemon.client.sendEvent("ota.request_check", { currentVersion: "4.1.0", channel: "stable" });
+        await waitFor(() => eventCount(daemon, "ota.check_result") === index + 1);
+        const reply = lastEventData(daemon, "ota.check_result");
+        expect(reply.available).toBe(false);
+        if (status === 200 && body.update_available === false) {
+          expect(reply.error ?? null).toBeNull();
+        } else {
+          expect(reply.error).toMatch(/\S/);
+        }
+      }
+      expect(requests).toBe(cases.length);
+      expect(callCount(daemon, "ota.begin")).toBe(0);
+    } finally {
+      server.stop(true);
+      bluetooth.client.disconnect();
+      daemon.client.cleanup();
+      await rm(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test.each([
+    "missing version", "refresh failed", "no update", "changed version", "changed kind", "reflash",
+    "already active", "session ended", "after begin",
+  ])("reports only current preflight failures for %s", async (scenario) => {
+    const stateDir = await mkdtemp(join(tmpdir(), "nocturne-install-"));
+    const daemon = new LoopbackDaemon();
+    const bluetooth = fakeBluetoothService(daemon);
+    const service = new CarThingOTAService({ stateDir });
+    const manager = new NocturneManager({
+      bluetoothService: bluetooth.service,
+      carThingOtaService: service,
+    });
+    const update: CarThingAvailableUpdate = {
+      version: "4.2.0", channel: "stable", kind: "image", updateId: "release-4.2.0",
+      expectedSha256: sha256(PRIMARY_BYTES), expectedSize: PRIMARY_BYTES.length,
+      updateUrlBase: "https://fixture.invalid", primaryAsset: "nocturne.swu", rangeAssets: [],
+      requiresReflash: scenario === "reflash", flashthingZipUrl: null,
+    };
+    const check = spyOn(service, "checkUpdate").mockImplementation(async () => {
+      if (scenario === "refresh failed") throw new Error("offline");
+      if (scenario === "session ended") manager.onEvent("ota.complete", {});
+      const available = scenario !== "no update";
+      return { available, update: available ? update : null, channel: "stable" };
+    });
+    spyOn(service, "prepareUpdateArtifacts").mockRejectedValue(new Error("offline"));
+    try {
+      await manager.initializeOffline();
+      await bluetooth.service.connect(DEVICE_ADDRESS);
+      if (scenario === "already active") manager["activeCarThingUpdate"] = update;
+      manager.onEvent("ota.request_install", {
+        current_version: scenario === "missing version" ? undefined : "4.1.0",
+        target_version: scenario === "changed version" ? "4.1.9" : update.version,
+        target_kind: scenario === "changed kind" ? "bandaid" : update.kind,
+      });
+      await manager["carThingInstallPromise"];
+      if (scenario === "session ended") await waitFor(() => !existsSync(stateDir));
+      if (scenario === "already active") {
+        expect(check).not.toHaveBeenCalled();
+        expect(manager["activeCarThingUpdate"]).toBe(update);
+      }
+      if (scenario.startsWith("changed")) {
+        expect(lastEventData(daemon, "ota.check_result")).toMatchObject({
+          available: true, kind: update.kind, version: update.version,
+        });
+      }
+      const began = scenario === "after begin";
+      expect(callCount(daemon, "ota.begin")).toBe(began ? 1 : 0);
+      expect(callCount(daemon, "ota.abandon")).toBe(began ? 1 : 0);
+      if (began || scenario === "already active" || scenario === "session ended") {
+        expect(eventCount(daemon, "ota.error")).toBe(0);
+      } else {
+        expect(eventCount(daemon, "ota.error")).toBe(1);
+        expect(lastEventData(daemon, "ota.error")).toMatchObject({
+          code: "unknownUpdate", msg: expect.stringMatching(/\S/),
+        });
+      }
+    } finally {
+      bluetooth.client.disconnect();
+      daemon.client.cleanup();
+      await rm(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("a rejected install only reports to the requesting Car Thing", async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "nocturne-install-route-"));
+    const daemon = new LoopbackDaemon();
+    const other = new LoopbackDaemon();
+    const bluetooth = fakeBluetoothService(daemon);
+    const service = new CarThingOTAService({ stateDir });
+    spyOn(service, "checkUpdate").mockRejectedValue(new Error("offline"));
+    const manager = new NocturneManager({ bluetoothService: bluetooth.service, carThingOtaService: service });
+    const first = new RPCClient("other", "base64-newline");
+    first.setSocket({ write: (data) => other.receive(data), end() {} });
+    try {
+      await manager.initializeOffline();
+      manager["connections"].set(first.id, { rpcClient: first, deviceInfo: null });
+      await bluetooth.service.connect(DEVICE_ADDRESS);
+      await daemon.client.sendEvent("ota.request_install", { current_version: "4.1.0" });
+      await manager["carThingInstallPromise"];
+      expect(eventCount(daemon, "ota.error")).toBe(1);
+      expect(eventCount(other, "ota.error")).toBe(0);
+    } finally {
+      manager["connections"].delete(first.id);
+      first.cleanup();
+      other.client.cleanup();
+      bluetooth.client.disconnect();
+      daemon.client.cleanup();
+      await rm(stateDir, { recursive: true, force: true });
+    }
+  });
+
   test("replacing a route rejects pending calls and prevents stale OTA writes", async () => {
     const stateDir = await mkdtemp(join(tmpdir(), "nocturne-manager-replace-"));
     const daemon = new LoopbackDaemon();

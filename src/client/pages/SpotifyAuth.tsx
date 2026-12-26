@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { get, post } from "../api";
-import { useAutoRefresh } from "../hooks/useWebSocket";
+import { useEvent } from "../hooks/useWebSocket";
+import type { SpotifyAuthState } from "../../server/services/spotify-service";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Music, ExternalLink, Loader2 } from "lucide-react";
@@ -21,27 +22,63 @@ interface SpotifyAuthProps {
   onSkipped?: () => void;
 }
 
+interface SpotifyStatusResponse {
+  authState: SpotifyAuthState;
+}
+
 export function SpotifyAuth({ onLinked, onSkipped }: SpotifyAuthProps = {}) {
   const { isWindows } = useConnectorPlatform();
-  const [authState, setAuthState] = useState<any>(null);
+  const [authState, setAuthState] = useState<SpotifyAuthState | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [skipConfirmOpen, setSkipConfirmOpen] = useState(false);
+  const revision = useRef(0);
+  const pendingStart = useRef<number | null>(null);
+  const lastStatus = useRef<SpotifyAuthState["status"] | null>(null);
 
-  const refresh = useCallback(async () => {
-    try {
-      const data = await get("/api/spotify/status");
-      setAuthState(data.authState);
-      setRefreshError(null);
-    } catch (error) {
-      setRefreshError(error instanceof Error ? error.message : String(error));
+  const applyStatus = useCallback((state: SpotifyAuthState) => {
+    revision.current++;
+    if (pendingStart.current !== null && state.status !== "loading") {
+      pendingStart.current = null;
+      setLoading(false);
+      if (state.status === "polling" && state.verificationUri) {
+        const url = state.verificationUri + (state.userCode ? `?code=${state.userCode}` : "");
+        window.open(url, "_blank");
+      }
     }
+    if (lastStatus.current === "loading" && (state.status === "idle" || state.status === "skipped")) {
+      setError("Could not link Spotify. Please try again.");
+    } else if (state.status === "loading" || state.status === "linked") {
+      setError(null);
+    }
+    lastStatus.current = state.status;
+    setAuthState(state);
+    setRefreshError(null);
   }, []);
 
-  useEffect(() => { refresh(); }, [refresh]);
+  const refresh = useCallback(async () => {
+    const request = ++revision.current;
+    try {
+      const data = await get<SpotifyStatusResponse>("/api/spotify/status");
+      if (request === revision.current) applyStatus(data.authState);
+    } catch (error) {
+      if (request === revision.current) {
+        setRefreshError(error instanceof Error ? error.message : String(error));
+      }
+    }
+  }, [applyStatus]);
 
-  useAutoRefresh(["spotify.auth.status"], refresh);
+  useEffect(() => {
+    void refresh();
+    return () => {
+      revision.current++;
+      pendingStart.current = null;
+    };
+  }, [refresh]);
+
+  useEvent("spotify.auth.status", applyStatus);
+  useEvent("ws.reconnected", refresh);
 
   const prevStatusRef = useRef<string | undefined>(undefined);
   useEffect(() => {
@@ -58,21 +95,20 @@ export function SpotifyAuth({ onLinked, onSkipped }: SpotifyAuthProps = {}) {
   }, [authState?.status, onLinked]);
 
   const startAuth = async () => {
+    const request = ++revision.current;
+    pendingStart.current = request;
     setLoading(true);
     setError(null);
     try {
-      const data = await post("/api/spotify/authorize");
-      setAuthState(data.authState);
-
-      if (data.authState?.status === "polling" && data.authState.verificationUri) {
-        const url = data.authState.verificationUri +
-          (data.authState.userCode ? `?code=${data.authState.userCode}` : "");
-        window.open(url, "_blank");
+      const data = await post<SpotifyStatusResponse>("/api/spotify/authorize");
+      if (pendingStart.current === request) applyStatus(data.authState);
+    } catch (err) {
+      if (pendingStart.current === request) {
+        pendingStart.current = null;
+        setError(err instanceof Error ? err.message : String(err));
+        setLoading(false);
       }
-    } catch (err: any) {
-      setError(err.message);
     }
-    setLoading(false);
   };
 
   const cancel = async () => {
@@ -89,8 +125,8 @@ export function SpotifyAuth({ onLinked, onSkipped }: SpotifyAuthProps = {}) {
     setLoading(true);
     setError(null);
     try {
-      const data = await post("/api/spotify/skip");
-      setAuthState(data.authState);
+      const data = await post<SpotifyStatusResponse>("/api/spotify/skip");
+      applyStatus(data.authState);
       setSkipConfirmOpen(false);
       onSkipped?.();
     } catch (err) {
@@ -167,7 +203,7 @@ export function SpotifyAuth({ onLinked, onSkipped }: SpotifyAuthProps = {}) {
           <CardContent>
             <div className="flex items-center justify-center gap-3 py-8">
               <Loader2 className="size-5 animate-spin text-muted" />
-              <p className="text-secondary">Starting authorization...</p>
+              <p className="text-secondary">Linking Spotify...</p>
             </div>
           </CardContent>
         </Card>

@@ -99,13 +99,16 @@ export class CarThingOTAService {
       headers: { Accept: "application/json" },
       signal: AbortSignal.timeout(30_000),
     });
-    if (!response.ok) {
+    if (response.status !== 200) {
       throw new Error(`OTA manifest returned HTTP ${response.status}`);
     }
 
     const manifest = asRecord(await response.json(), "OTA manifest");
     const responseChannel = optionalString(manifest.channel) ?? channel;
-    if (manifest.update_available !== true) {
+    if (typeof manifest.update_available !== "boolean") {
+      throw new Error("The update service returned invalid release metadata.");
+    }
+    if (!manifest.update_available) {
       return { available: false, channel: responseChannel, update: null };
     }
 

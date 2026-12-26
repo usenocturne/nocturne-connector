@@ -671,7 +671,7 @@ export class NocturneManager implements RPCClientDelegate, SpotifyWebSocketDeleg
     }
   }
 
-  onEvent(topic: string, data: unknown): void {
+  onEvent(topic: string, data: unknown, source?: RPCClient): void {
     if (topic === "chunk.retransmit_request") {
       const d = data as any;
       const messageId = d?.message_id;
@@ -688,11 +688,11 @@ export class NocturneManager implements RPCClientDelegate, SpotifyWebSocketDeleg
     } else if (topic === "ota.request_check") {
       void this.handleCarThingOtaCheck(data);
     } else if (topic === "ota.request_install") {
-      if (this.carThingInstallPromise || this.carThingResumePromise) {
+      if (this.carThingInstallPromise || this.carThingResumePromise || this.activeCarThingUpdate) {
         log.info("Ignoring duplicate OTA install request while one is active");
         return;
       }
-      const install = this.handleCarThingOtaInstall(data)
+      const install = this.handleCarThingOtaInstall(data, source)
         .catch((err) => {
           log.error(`Car Thing OTA install request failed: ${errorMessage(err)}`);
         })
@@ -770,39 +770,53 @@ export class NocturneManager implements RPCClientDelegate, SpotifyWebSocketDeleg
     }
   }
 
-  private async handleCarThingOtaInstall(data: unknown): Promise<void> {
-    const client = this.otaRPCClient();
+  private async handleCarThingOtaInstall(data: unknown, client = this.otaRPCClient()): Promise<void> {
     if (!client) return;
+    const route = this.connections.get(client.id);
+    if (route?.rpcClient !== client) return;
     const params = carThingOtaRequestParams(data);
-    const versions = this.carThingOtaVersions(params);
-    if (!versions) throw new Error("Device version is unavailable");
-
+    const versions = carThingOtaRequestVersions(params, route.deviceInfo);
     const generation = this.carThingOtaGeneration;
-    let beganUpdateId: string | null = null;
-    let rememberedUpdate = false;
+    const isCurrent = () =>
+      generation === this.carThingOtaGeneration &&
+      this.connections.get(client.id) === route &&
+      !this.activeCarThingUpdate;
+    const reject = async (msg: string) => {
+      if (isCurrent()) await client.sendEvent("ota.error", { code: "unknownUpdate", msg });
+    };
+
+    if (!versions) return reject("Device version is unavailable. Check for updates again before installing.");
+    let check;
     try {
-      const check = await this.carThingOtaService.checkUpdate(
+      check = await this.carThingOtaService.checkUpdate(
         versions.currentVersion,
         params.channel,
         versions.imageVersion,
         versions.bandaidVersion,
       );
-      const update = check.update;
-      if (!update) throw new Error("No update is available to install");
-      if (
-        (params.targetVersion && update.version !== params.targetVersion) ||
-        (params.targetKind && update.kind !== params.targetKind)
-      ) {
-        await this.sendCarThingCheckResult(client, update, check.channel);
-        log.warn(
-          `Refusing changed OTA target ${params.targetVersion ?? "*"}/${params.targetKind ?? "*"}; latest is ${update.version}/${update.kind}`,
-        );
-        return;
-      }
-      if (update.requiresReflash) {
-        throw new Error("This update requires a full reflash");
-      }
+    } catch (err) {
+      log.warn(`OTA metadata refresh failed: ${errorMessage(err)}`);
+      return reject("Unable to refresh update metadata. Check for updates again before installing.");
+    }
+    if (!isCurrent()) return;
+    const update = check.update;
+    if (!update) return reject("No update is available to install.");
+    if (
+      (params.targetVersion && update.version !== params.targetVersion) ||
+      (params.targetKind && update.kind !== params.targetKind)
+    ) {
+      await this.sendCarThingCheckResult(client, update, check.channel).catch((err) => {
+        log.warn(`Could not report the changed OTA target: ${errorMessage(err)}`);
+      });
+      return reject("The available update changed. Check for updates again before installing.");
+    }
+    if (update.requiresReflash) {
+      return reject("This update requires a full reflash using a computer.");
+    }
 
+    let beganUpdateId: string | null = null;
+    let rememberedUpdate = false;
+    try {
       const begin = await client.call("ota.begin", {
         kind: update.kind,
         updateId: update.updateId,
@@ -1155,7 +1169,7 @@ export class NocturneManager implements RPCClientDelegate, SpotifyWebSocketDeleg
     } else if (uri.startsWith("spotify:local:")) {
       const parts = uri.split(":");
       if (parts.length >= 5 && (!Array.isArray(track.metadata.artists) || track.metadata.artists.length === 0)) {
-        const decoded = decodeURIComponent(parts[2]).replace(/\+/g, " ");
+        const decoded = decodeURIComponent(parts[2].replace(/\+/g, " "));
         const names = decoded.split(",").map((n) => n.trim()).filter(Boolean);
         track.metadata.artists = names.map((name) => ({
           id: "",

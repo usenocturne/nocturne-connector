@@ -10,8 +10,11 @@ const logFile =
     ? join(CONNECTOR_STATE_DIR, "logs", "connector.log")
     : null;
 
+const configuredLevel = process.env.LOG_LEVEL?.trim().toLowerCase();
 const currentLevel: LogLevel =
-  (process.env.LOG_LEVEL as LogLevel) || "info";
+  configuredLevel === "debug" || configuredLevel === "warn" || configuredLevel === "error"
+    ? configuredLevel
+    : "info";
 
 function shouldLog(level: LogLevel): boolean {
   return LOG_LEVELS[level] >= LOG_LEVELS[currentLevel];
@@ -50,6 +53,7 @@ function formatLine(level: LogLevel, category: string, msg: string, args: unknow
   const suffix = args.length
     ? ` ${args.map((arg) => {
         try {
+          if (arg instanceof Error) return arg.stack || arg.toString();
           return typeof arg === "string" ? arg : JSON.stringify(arg);
         } catch {
           return String(arg);

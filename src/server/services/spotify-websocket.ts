@@ -92,14 +92,18 @@ export class SpotifyWebSocketService {
   async connect(): Promise<void> {
     if (this._isConnected || this.isConnecting) return;
 
+    const generation = this.generation;
+    this.isIntentionalDisconnect = false;
     this.isConnecting = true;
     this.shouldMaintainConnection = true;
     this.hasReceivedConnectionId = false;
 
     try {
       const { dealer } = await this.resolveEndpoints();
+      if (generation !== this.generation) return;
       const accessToken = await this.spotify.getValidAccessToken();
 
+      if (generation !== this.generation) return;
       if (!this.shouldMaintainConnection || this.isIntentionalDisconnect) {
         this.isConnecting = false;
         return;
@@ -148,7 +152,13 @@ export class SpotifyWebSocketService {
         }
       };
     } catch (err) {
+      if (generation !== this.generation) return;
       this.isConnecting = false;
+      if (isTerminalAuthError(err)) {
+        this.disconnect();
+      } else if (this.shouldMaintainConnection) {
+        this.scheduleReconnect();
+      }
       throw err;
     }
   }
@@ -301,15 +311,7 @@ export class SpotifyWebSocketService {
       try {
         await this.reconnect();
       } catch (err) {
-        if (isTerminalAuthError(err)) {
-          log.warn(
-            `Token-refresh reconnect aborted (auth lost): ${err}. Disconnecting.`
-          );
-          this.disconnect();
-        } else {
-          log.error(`Token-refresh reconnect failed: ${err}`);
-          if (this.shouldMaintainConnection) this.scheduleReconnect();
-        }
+        log.error(`Token-refresh reconnect failed: ${err}`);
       }
     }, this.tokenRefreshInterval);
   }
@@ -357,12 +359,6 @@ export class SpotifyWebSocketService {
           await this.connect();
         } catch (err) {
           log.error(`Reconnect attempt ${this.reconnectAttempts} failed: ${err}`);
-          if (isTerminalAuthError(err)) {
-            log.warn("Reconnect aborted: auth lost. Stopping reconnect loop.");
-            this.disconnect();
-          } else if (this.shouldMaintainConnection) {
-            this.scheduleReconnect();
-          }
         }
       }
     }, delay);

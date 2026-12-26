@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { get, post } from "../api";
-import { useEvent } from "../hooks/useWebSocket";
+import { useAutoRefresh, useEvent } from "../hooks/useWebSocket";
 import { useAuth } from "../hooks/useAuth";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -143,14 +143,17 @@ export function Settings() {
     refreshSystemMedia();
   }, [refreshSystemMedia]);
 
-  useEvent("spotify.auth.status", refreshSystemMedia);
+  useAutoRefresh(["spotify.auth.status"], refreshSystemMedia);
 
-  useEffect(() => {
+  const refreshOta = useCallback(() => {
     if (isWindows) return;
     get<ConnectorOtaStatus>("/api/ota/connector/status")
       .then(setOtaStatus)
-      .catch(() => { });
+      .catch((error) => console.warn("Could not refresh Connector update status", error));
   }, [isWindows]);
+
+  useEffect(refreshOta, [refreshOta]);
+  useEvent("ws.reconnected", refreshOta);
 
   useEvent(
     "connector.ota.status",

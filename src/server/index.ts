@@ -1,6 +1,5 @@
 import { hasErrorCode } from "./utils/errors";
-import { Elysia } from "elysia";
-import { cors } from "@elysiajs/cors";
+import { createHttpApp } from "./http-app";
 import type { Server } from "bun";
 import { BIND_HOST, CLIENT_DIST_DIR, PORT } from "./config";
 import { createLogger } from "./utils/logger";
@@ -16,6 +15,7 @@ import { createDeviceRoutes } from "./routes/device";
 import { createAnalyticsRoutes } from "./routes/analytics";
 import { createOtaRoutes } from "./routes/ota";
 import { createMediaRoutes } from "./routes/media";
+import { startHostnameResponder } from "./services/hostname-responder";
 import { existsSync } from "fs";
 import { createPlatformComposition } from "./platform";
 import { fileURLToPath } from "url";
@@ -93,8 +93,7 @@ async function main() {
   manager.setWSBroadcast(broadcast);
   await manager.initializeOffline();
 
-  const app = new Elysia()
-    .use(cors())
+  const app = createHttpApp()
     .use(createInfoRoutes())
     .use(createPowerRoutes())
     .use(createAuthRoutes(manager.authService, manager.setupStateService))
@@ -230,6 +229,7 @@ async function main() {
   serverRef = app.server ?? null;
   const boundPort = app.server?.port ?? PORT;
   log.info(`Server listening on http://${BIND_HOST}:${boundPort}`);
+  if (boundPort === 80) startHostnameResponder();
   if (windowsHost && process.env.NOCTURNE_HOST_PIPE) {
     process.stdout.write(`NOCTURNE_READY_PORT=${boundPort}\n`);
   }

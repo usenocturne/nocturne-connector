@@ -1,4 +1,5 @@
 import { createLogger } from "../utils/logger";
+import { PairingAgent } from "./pairing-agent";
 import type { BluetoothDevice } from "./types";
 
 export type { BluetoothDevice } from "./types";
@@ -38,7 +39,16 @@ export function propsToDevice(props: any, existing?: BluetoothDevice): Bluetooth
   };
 }
 
+function devicePath(address: string): string {
+  return `/org/bluez/hci0/dev_${address.replace(/:/g, "_")}`;
+}
+
+interface PropertyWatch {
+  detach?: () => void;
+}
+
 export class BlueZAdapter {
+  readonly pairingAgent = new PairingAgent();
   private bus: any = null;
   private dbus: any = null;
   private adapter: any = null;
@@ -87,6 +97,7 @@ export class BlueZAdapter {
       manager.on("InterfacesRemoved", (path: string, interfaces: string[]) => {
         if (interfaces.includes("org.bluez.Device1")) {
           this.deviceCache.delete(path);
+          this.watchedPaths.get(path)?.detach?.();
           this.watchedPaths.delete(path);
         }
       });
@@ -109,12 +120,14 @@ export class BlueZAdapter {
 
   private async watchDeviceProperties(path: string): Promise<void> {
     if (this.watchedPaths.has(path)) return;
-    this.watchedPaths.add(path);
+    const watch: PropertyWatch = {};
+    this.watchedPaths.set(path, watch);
     try {
       const obj = await this.bus.getProxyObject("org.bluez", path);
+      if (this.watchedPaths.get(path) !== watch) return;
       const props = obj.getInterface("org.freedesktop.DBus.Properties");
 
-      props.on("PropertiesChanged", (iface: string, changed: any) => {
+      const onChange = (iface: string, changed: any) => {
         if (iface === "org.bluez.Device1") {
           const prev = this.deviceCache.get(path);
           const wasConnected = prev?.connected ?? false;
@@ -138,9 +151,11 @@ export class BlueZAdapter {
             this.onDeviceUpdated?.(next);
           }
         }
-      });
+      };
+      props.on("PropertiesChanged", onChange);
+      watch.detach = () => props.removeListener("PropertiesChanged", onChange);
     } catch (err) {
-      this.watchedPaths.delete(path);
+      if (this.watchedPaths.get(path) === watch) this.watchedPaths.delete(path);
       log.warn(`Failed to watch properties for ${path}: ${err}`);
     }
   }
@@ -185,7 +200,6 @@ export class BlueZAdapter {
     try {
       const obj = await this.bus.getProxyObject("org.bluez", this.adapterPath);
       const propsIface = obj.getInterface("org.freedesktop.DBus.Properties");
-      await propsIface.Set("org.bluez.Adapter1", "DiscoverableTimeout", new this.dbus.Variant("u", 0));
       await propsIface.Set("org.bluez.Adapter1", "Discoverable", new this.dbus.Variant("b", enabled));
       log.info(`Adapter discoverable: ${enabled}`);
     } catch (err) {
@@ -198,7 +212,6 @@ export class BlueZAdapter {
     try {
       const obj = await this.bus.getProxyObject("org.bluez", this.adapterPath);
       const propsIface = obj.getInterface("org.freedesktop.DBus.Properties");
-      await propsIface.Set("org.bluez.Adapter1", "PairableTimeout", new this.dbus.Variant("u", 0));
       await propsIface.Set("org.bluez.Adapter1", "Pairable", new this.dbus.Variant("b", enabled));
       log.info(`Adapter pairable: ${enabled}`);
     } catch (err) {
@@ -211,15 +224,15 @@ export class BlueZAdapter {
     try {
       try {
         await this.adapter.SetDiscoveryFilter({
-          Transport: { value: "auto", type: "s" },
-          DuplicateData: { value: true, type: "b" },
-          RSSI: { value: -100, type: "n" },
+          Transport: new this.dbus.Variant("s", "auto"),
+          DuplicateData: new this.dbus.Variant("b", true),
+          RSSI: new this.dbus.Variant("n", -100),
         });
       } catch (error) {
         log.debug("Custom discovery filter unavailable; using adapter defaults", error);
       }
       await this.adapter.StartDiscovery();
-      log.info("Discovery started (Transport=auto, DuplicateData=true, RSSI≥-100)");
+      log.info("Discovery started");
     } catch (err) {
       log.error(`Failed to start discovery: ${err}`);
       throw err;
@@ -276,7 +289,7 @@ export class BlueZAdapter {
   private onPairFailed: ((address: string, error: string) => void) | null = null;
   private onDeviceFound: ((device: BluetoothDevice) => void) | null = null;
   private onDeviceUpdated: ((device: BluetoothDevice) => void) | null = null;
-  private watchedPaths = new Set<string>();
+  private watchedPaths = new Map<string, PropertyWatch>();
 
   setOnDeviceConnected(handler: (address: string) => void): void {
     this.onDeviceConnected = handler;
@@ -300,22 +313,41 @@ export class BlueZAdapter {
 
   async pairDevice(address: string): Promise<void> {
     if (!this.bus) throw new Error("BlueZ not available");
-    const path = `/org/bluez/hci0/dev_${address.replace(/:/g, "_")}`;
+    const path = devicePath(address);
     const obj = await this.bus.getProxyObject("org.bluez", path);
     const device = obj.getInterface("org.bluez.Device1");
-    device.Pair().then(async () => {
+    const props = obj.getInterface("org.freedesktop.DBus.Properties");
+    if ((await props.Get("org.bluez.Device1", "Paired"))?.value !== false) {
+      throw new Error("Select an unpaired Bluetooth device");
+    }
+    this.pairingAgent.pair(path, device, () => this.removeDevice(address)).then(async () => {
       log.info(`Paired with ${address}, auto-trusting`);
       await this.trustDevice(address);
       this.onPairComplete?.(address);
-    }).catch((err: any) => {
+    }).catch((err: unknown) => {
       log.error(`Pairing failed for ${address}: ${err}`);
       this.onPairFailed?.(address, err instanceof Error ? err.message : String(err));
     });
   }
 
-  async trustDevice(address: string): Promise<void> {
+  async requirePaired(address: string, requireTrusted = false): Promise<void> {
     if (!this.bus) throw new Error("BlueZ not available");
-    const path = `/org/bluez/hci0/dev_${address.replace(/:/g, "_")}`;
+    const path = devicePath(address);
+    const obj = await this.bus.getProxyObject("org.bluez", path);
+    const props = obj.getInterface("org.freedesktop.DBus.Properties");
+    const paired = await props.Get("org.bluez.Device1", "Paired");
+    if (paired?.value !== true || this.pairingAgent.isPairing(path)) {
+      throw new Error("Confirm Bluetooth pairing before connecting or trusting this device");
+    }
+    if (requireTrusted && (await props.Get("org.bluez.Device1", "Trusted"))?.value !== true) {
+      throw new Error("Automatic Bluetooth connections require a trusted device");
+    }
+  }
+
+  async trustDevice(address: string): Promise<void> {
+    const path = devicePath(address);
+    if (this.pairingAgent.isPairing(path)) return;
+    await this.requirePaired(address);
     const obj = await this.bus.getProxyObject("org.bluez", path);
     const props = obj.getInterface("org.freedesktop.DBus.Properties");
     await props.Set("org.bluez.Device1", "Trusted", new this.dbus.Variant("b", true));
@@ -324,7 +356,7 @@ export class BlueZAdapter {
 
   async removeDevice(address: string): Promise<void> {
     if (!this.adapter) throw new Error("BlueZ not available");
-    const path = `/org/bluez/hci0/dev_${address.replace(/:/g, "_")}`;
+    const path = devicePath(address);
     await this.adapter.RemoveDevice(path);
     log.info(`Removed device ${address}`);
   }

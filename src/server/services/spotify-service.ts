@@ -34,6 +34,16 @@ const LOCAL_DEVICE_POLL_INTERVAL_MS = 500;
 
 export const LRCLIB_USER_AGENT = SPOTIFY_USER_AGENT;
 
+function connectVolumePercent(device: { volume?: unknown; capabilities?: { volume_steps?: unknown } }): number | null {
+  const { volume } = device;
+  if (volume === undefined) {
+    const steps = device.capabilities?.volume_steps;
+    return typeof steps === "number" && Number.isSafeInteger(steps) && steps > 0 ? 0 : null;
+  }
+  if (typeof volume !== "number" || !Number.isInteger(volume) || volume < 0 || volume > 65535) return null;
+  return Math.round((volume / 65535) * 100);
+}
+
 export interface LyricsLookupRequest {
   contentId?: string;
   trackName?: string;
@@ -89,6 +99,8 @@ export type SpotifyAuthState =
   | { status: "polling"; deviceCode: string; userCode: string; verificationUri: string; interval: number }
   | { status: "linked"; displayName: string | null }
   | { status: "skipped" };
+
+type SpotifyDevicePoll = Extract<SpotifyAuthState, { status: "polling" }>;
 
 export interface SpotifySkipPreferenceStore {
   load(): boolean;
@@ -149,6 +161,23 @@ interface CachedCredentials {
   accessTokenExpiresAt: Date | null;
 }
 
+type FreshCredentials = CachedCredentials & { accessTokenExpiresAt: Date };
+
+interface SpotifyAuthorization {
+  previous: SpotifyAuthState;
+  committing?: boolean;
+}
+
+interface SpotifySession {
+  userID: string | null;
+  spotifyUserId?: string;
+  authorization?: SpotifyAuthorization;
+  authCheck?: Promise<void>;
+  refresh?: Promise<void>;
+  saving?: Promise<void>;
+  disconnecting?: boolean;
+}
+
 export class SpotifyService {
   private static TOKEN_REFRESH_INTERVAL = 30 * 60 * 1000; // 30 minutes
 
@@ -161,11 +190,10 @@ export class SpotifyService {
   private clientToken: string | null = null;
   private clientTokenExpiresAt: Date | null = null;
   private inFlightClientTokenPromise: Promise<string> | null = null;
-  private inFlightRefreshPromise: Promise<void> | null = null;
-  private pollingInterval: ReturnType<typeof setInterval> | null = null;
+  private pollingTimer: ReturnType<typeof setTimeout> | null = null;
+  private deviceCodeExpiryTimer: ReturnType<typeof setTimeout> | null = null;
   private tokenRefreshTimer: ReturnType<typeof setInterval> | null = null;
   private authCheckRetryTimer: ReturnType<typeof setTimeout> | null = null;
-  private inFlightAuthCheckPromise: Promise<void> | null = null;
   private authCheckAttempts = 0;
   private authStateCallbacks: ((state: SpotifyAuthState) => void)[] = [];
   private getUserID: () => string | null;
@@ -173,7 +201,7 @@ export class SpotifyService {
   private spclientEndpoint: string | null = null;
   private _activeDeviceId: string | null = null;
   private lastWakeDevicesAt = 0;
-  private _spotifyUserId: string | null = null;
+  private session: SpotifySession;
   zeroconf = new SpotifyZeroconf();
 
   constructor(
@@ -185,6 +213,7 @@ export class SpotifyService {
   ) {
     this.dbStorage = dbStorage;
     this.getUserID = getUserID;
+    this.session = { userID: getUserID() };
     this.skipPreferenceStore = skipPreferenceStore;
     this.skipSupported = skipSupported;
     this.authState = skipSupported && skipPreferenceStore.load()
@@ -205,6 +234,9 @@ export class SpotifyService {
   }
 
   private setAuthState(state: SpotifyAuthState): void {
+    if (state.status !== "loading" && state.status !== "polling") {
+      this.session.authorization = undefined;
+    }
     this.authState = state;
     if (state.status === "linked") {
       this.startTokenRefreshTimer();
@@ -218,6 +250,7 @@ export class SpotifyService {
     if (!this.skipSupported) {
       throw new Error("Skipping Spotify is not supported on this platform");
     }
+    if (this.session.authorization?.committing) throw new Error("Spotify authorization is being saved");
     this.stopPolling();
     this.cancelAuthCheckRetry();
     this.skipPreferenceStore.save(true);
@@ -264,33 +297,52 @@ export class SpotifyService {
     return this._activeDeviceId;
   }
 
+  private resetSession(userID: string | null): SpotifySession {
+    this.stopPolling();
+    this.cancelAuthCheckRetry();
+    this.cachedCredentials = null;
+    this._activeDeviceId = null;
+    this.session = { userID };
+    this.setAuthState(this.unlinkedAuthState());
+    return this.session;
+  }
+
+  private currentSession(): SpotifySession {
+    const userID = this.getUserID();
+    return this.session.userID === userID ? this.session : this.resetSession(userID);
+  }
+
+  private requireCurrent(session: SpotifySession): void {
+    if (session !== this.session || session.userID !== this.getUserID() || session.disconnecting) {
+      throw new NotAuthenticatedError();
+    }
+  }
+
   private async getSpotifyUserId(): Promise<string | null> {
-    if (this._spotifyUserId) return this._spotifyUserId;
+    const session = this.currentSession();
+    if (session.spotifyUserId) return session.spotifyUserId;
     try {
       const profile = await this.handleGetUserProfile();
+      this.requireCurrent(session);
       const uri = profile?.profile?.uri ?? profile?.uri;
-      if (typeof uri === "string") {
-        this._spotifyUserId = uri.split(":").pop() ?? null;
-      }
-      if (!this._spotifyUserId) {
-        this._spotifyUserId = profile?.profile?.username ?? profile?.username ?? null;
-      }
-    } catch (error) { log.debug("Spotify user identity lookup failed; retaining the previous identity", error); }
-    return this._spotifyUserId;
+      const id = typeof uri === "string" ? uri.split(":").pop() : undefined;
+      session.spotifyUserId = id || profile?.profile?.username || profile?.username;
+    } catch (error) {
+      log.debug("Spotify user identity lookup failed", error);
+    }
+    return session.spotifyUserId ?? null;
   }
 
   async checkAuthStatus(): Promise<void> {
-    if (this.inFlightAuthCheckPromise) {
-      return this.inFlightAuthCheckPromise;
-    }
-
-    this.inFlightAuthCheckPromise = this.performAuthStatusCheck().finally(() => {
-      this.inFlightAuthCheckPromise = null;
+    const session = this.currentSession();
+    if (session.disconnecting || session.authorization) return;
+    session.authCheck ??= this.performAuthStatusCheck(session).finally(() => {
+      session.authCheck = undefined;
     });
-    return this.inFlightAuthCheckPromise;
+    return session.authCheck;
   }
 
-  private async performAuthStatusCheck(): Promise<void> {
+  private async performAuthStatusCheck(session: SpotifySession): Promise<void> {
     // Always cancel any pending retry; this call is the authoritative state probe.
     if (this.authCheckRetryTimer) {
       clearTimeout(this.authCheckRetryTimer);
@@ -313,6 +365,7 @@ export class SpotifyService {
     this.authCheckAttempts++;
     try {
       const credentials = await this.dbStorage.loadCredentials(userID);
+      this.requireCurrent(session);
       this.cachedCredentials = { userID, ...credentials };
       if (this.authState.status !== "linked") {
         this.setAuthState({ status: "linked", displayName: null });
@@ -325,13 +378,18 @@ export class SpotifyService {
         await this.refreshToken();
       }
 
+      this.requireCurrent(session);
       const displayName = await this.getSpotifyDisplayName();
+      this.requireCurrent(session);
       this.authCheckAttempts = 0;
       this.resetSkippedState();
       this.setAuthState({ status: "linked", displayName });
     } catch (err) {
+      if (session !== this.session || session.userID !== this.getUserID()) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes("No credentials found")) {
+        this.cachedCredentials = null;
+        session.spotifyUserId = undefined;
         this.authCheckAttempts = 0;
         this.setAuthState(this.unlinkedAuthState());
         return;
@@ -344,6 +402,8 @@ export class SpotifyService {
         } catch (delErr) {
           log.warn(`Failed to delete credentials: ${delErr}`);
         }
+        if (session !== this.session) return;
+        session.spotifyUserId = undefined;
         this.cachedCredentials = null;
         this.setAuthState(this.unlinkedAuthState());
         return;
@@ -369,53 +429,87 @@ export class SpotifyService {
   }
 
   async startDeviceAuthorization(): Promise<void> {
-    this.setAuthState({ status: "loading" });
-
-    const body = new URLSearchParams({
-      client_id: SPOTIFY_CLIENT_ID,
-      scope: SPOTIFY_SCOPES,
-    });
-
-    const res = await fetch("https://accounts.spotify.com/oauth2/device/authorize", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: body.toString(),
-    });
-
-    if (!res.ok) throw new Error(`Device auth failed: ${res.status}`);
-    const data = await res.json();
-
-    this.setAuthState({
-      status: "polling",
-      deviceCode: data.device_code,
-      userCode: data.user_code,
-      verificationUri: data.verification_uri,
-      interval: data.interval || 5,
-    });
-
-    this.startPolling(data.device_code, data.interval || 5);
-  }
-
-  private startPolling(deviceCode: string, interval: number): void {
+    const previous = this.currentSession();
+    if (!previous.userID || previous.disconnecting) throw new NotAuthenticatedError();
+    if (previous.authorization?.committing) return previous.saving;
     this.stopPolling();
-    this.pollingInterval = setInterval(() => {
-      this.pollForToken(deviceCode).catch((err) => {
-        log.error(`Polling error: ${err.message}`);
+    this.cancelAuthCheckRetry();
+    const session: SpotifySession = {
+      userID: previous.userID,
+      spotifyUserId: previous.spotifyUserId,
+      saving: previous.saving,
+      authorization: { previous: previous.authorization?.previous ?? this.authState },
+    };
+    this.session = session;
+    const loading: SpotifyAuthState = { status: "loading" };
+    this.setAuthState(loading);
+    try {
+      const body = new URLSearchParams({
+        client_id: SPOTIFY_CLIENT_ID,
+        scope: SPOTIFY_SCOPES,
       });
-    }, interval * 1000);
-  }
 
-  private stopPolling(): void {
-    if (this.pollingInterval) {
-      clearInterval(this.pollingInterval);
-      this.pollingInterval = null;
+      const res = await fetch("https://accounts.spotify.com/oauth2/device/authorize", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
+      });
+
+      if (!res.ok) throw new Error(`Device auth failed: ${res.status}`);
+      const data = await res.json();
+      if (session !== this.currentSession() || this.authState !== loading) return;
+
+      const interval = Number(data.interval);
+      const poll: SpotifyDevicePoll = {
+        status: "polling",
+        deviceCode: data.device_code,
+        userCode: data.user_code,
+        verificationUri: data.verification_uri,
+        interval: Number.isFinite(interval) && interval > 0 ? interval : 5,
+      };
+
+      this.setAuthState(poll);
+      this.startPolling(poll, data.expires_in);
+    } catch (error) {
+      if (session === this.currentSession() && this.authState === loading) this.cancelAuthorization();
+      throw error;
     }
   }
 
-  private async pollForToken(deviceCode: string): Promise<void> {
+  private startPolling(poll: SpotifyDevicePoll, expiresIn: number): void {
+    if (Number.isFinite(expiresIn)) {
+      this.deviceCodeExpiryTimer = setTimeout(() => {
+        if (this.authState === poll) this.cancelAuthorization();
+      }, expiresIn * 1000);
+    }
+
+    const schedule = () => {
+      this.pollingTimer = setTimeout(async () => {
+        try {
+          await this.pollForToken(poll);
+        } catch (err) {
+          log.error(`Polling error: ${err}`);
+        }
+        if (this.pollingTimer && this.authState === poll) schedule();
+      }, poll.interval * 1000);
+    };
+    schedule();
+  }
+
+  private stopPolling(): void {
+    if (this.pollingTimer) clearTimeout(this.pollingTimer);
+    if (this.deviceCodeExpiryTimer) clearTimeout(this.deviceCodeExpiryTimer);
+    this.pollingTimer = null;
+    this.deviceCodeExpiryTimer = null;
+  }
+
+  private async pollForToken(poll: SpotifyDevicePoll): Promise<void> {
+    const session = this.currentSession();
+    const { authorization, userID } = session;
+    if (this.authState !== poll || !authorization || !userID) return;
     const body = new URLSearchParams({
       client_id: SPOTIFY_CLIENT_ID,
-      device_code: deviceCode,
+      device_code: poll.deviceCode,
       grant_type: "urn:ietf:params:oauth:grant-type:device_code",
     });
 
@@ -427,68 +521,92 @@ export class SpotifyService {
 
     const data = await res.json();
 
+    if (this.authState !== poll) return;
+    this.requireCurrent(session);
     if (data.error === "authorization_pending") return;
-    if (data.error === "slow_down") return;
-    if (data.error === "expired_token") {
-      this.stopPolling();
-      this.setAuthState(this.unlinkedAuthState());
+    if (data.error === "slow_down") {
+      poll.interval += 5;
       return;
     }
     if (data.error) {
-      this.stopPolling();
+      this.cancelAuthorization();
+      if (data.error === "expired_token") return;
       throw new Error(data.error_description || data.error);
     }
+    if (!res.ok || !data.access_token || !data.refresh_token || !data.token_type || !(data.expires_in > 0)) {
+      this.cancelAuthorization();
+      throw new Error("Invalid Spotify authorization response");
+    }
 
-    this.stopPolling();
-    const userID = this.getUserID();
-    if (!userID) throw new NotAuthenticatedError("No user ID available");
-
-    const expiresAt = new Date(Date.now() + data.expires_in * 1000);
-    this.cachedCredentials = {
+    const credentials: FreshCredentials = {
       userID,
       accessToken: data.access_token,
       refreshToken: data.refresh_token,
-      scope: data.scope,
+      scope: data.scope ?? null,
       tokenType: data.token_type,
-      accessTokenExpiresAt: expiresAt,
+      accessTokenExpiresAt: new Date(Date.now() + data.expires_in * 1000),
     };
-    this._spotifyUserId = null;
+    const displayName = await this.getSpotifyDisplayName(credentials.accessToken);
+    if (session.saving) await session.saving.catch((err) => log.warn(`Pending credential save failed: ${err}`));
+    if (session !== this.currentSession() || this.authState !== poll) return;
+    await this.commitAuthorization(session, authorization, credentials, displayName);
+  }
 
-    await this.dbStorage.saveCredentials(
-      data.access_token,
-      data.refresh_token,
-      data.scope,
-      data.token_type,
-      expiresAt,
-      userID
-    );
-
-    const displayName = await this.getSpotifyDisplayName();
-    this.resetSkippedState();
-    this.setAuthState({ status: "linked", displayName });
+  private async commitAuthorization(
+    session: SpotifySession,
+    authorization: SpotifyAuthorization,
+    credentials: FreshCredentials,
+    displayName: string | null,
+  ): Promise<void> {
+    this.stopPolling();
+    authorization.committing = true;
+    try {
+      this.setAuthState({ status: "loading" });
+      if (session !== this.currentSession()) return;
+      session.saving = this.dbStorage.saveCredentials(
+        credentials.accessToken,
+        credentials.refreshToken,
+        credentials.scope,
+        credentials.tokenType,
+        credentials.accessTokenExpiresAt,
+        credentials.userID,
+      );
+      await session.saving;
+      if (session !== this.currentSession()) return;
+      this.resetSkippedState();
+      this.cachedCredentials = credentials;
+      this.session = { userID: credentials.userID };
+      this.setAuthState({ status: "linked", displayName });
+    } catch (error) {
+      if (session === this.currentSession() && session.authorization === authorization) {
+        this.setAuthState(authorization.previous);
+      }
+      throw error;
+    } finally {
+      session.saving = undefined;
+    }
   }
 
   cancelAuthorization(): void {
+    const { authorization } = this.currentSession();
+    if (!authorization || authorization.committing) return;
     this.stopPolling();
     this.cancelAuthCheckRetry();
-    this.setAuthState(this.unlinkedAuthState());
+    this.setAuthState(authorization.previous);
   }
 
   async disconnect(): Promise<void> {
-    this.stopPolling();
-    this.stopTokenRefreshTimer();
-    this.cancelAuthCheckRetry();
-    const userID = this.getUserID();
-    if (userID) {
-      try {
-        await this.dbStorage.deleteCredentials(userID);
-      } catch (err) {
-        log.warn(`Failed to delete credentials: ${err}`);
-      }
+    const { userID, saving } = this.currentSession();
+    const session = this.resetSession(userID);
+    session.disconnecting = true;
+    try {
+      if (saving) await saving.catch((err) => log.warn(`Pending credential save failed: ${err}`));
+      if (userID) await this.dbStorage.deleteCredentials(userID);
+    } catch (err) {
+      log.warn(`Failed to delete credentials: ${err}`);
+    } finally {
+      session.disconnecting = false;
     }
-    this.cachedCredentials = null;
-    this._spotifyUserId = null;
-    this.setAuthState(this.unlinkedAuthState());
   }
 
   private cancelAuthCheckRetry(): void {
@@ -500,8 +618,9 @@ export class SpotifyService {
   }
 
   async getValidAccessToken(): Promise<string> {
-    const userID = this.getUserID();
-    if (!userID) throw new NotAuthenticatedError();
+    const session = this.currentSession();
+    const { userID } = session;
+    if (!userID || session.disconnecting) throw new NotAuthenticatedError();
 
     if (this.cachedCredentials?.userID === userID && this.cachedCredentials.accessTokenExpiresAt) {
       const bufferMs = 5 * 60 * 1000;
@@ -510,27 +629,24 @@ export class SpotifyService {
       }
     }
 
+    if (session.authorization) throw new NotAuthenticatedError();
     await this.refreshToken();
-    if (!this.cachedCredentials) throw new Error("Failed to refresh token");
+    this.requireCurrent(session);
+    if (this.cachedCredentials?.userID !== userID) throw new Error("Failed to refresh token");
     return this.cachedCredentials.accessToken;
   }
 
   private async refreshToken(): Promise<void> {
-    if (this.inFlightRefreshPromise) {
-      await this.inFlightRefreshPromise;
-      return;
-    }
-
-    this.inFlightRefreshPromise = this._doRefreshToken();
-    try {
-      await this.inFlightRefreshPromise;
-    } finally {
-      this.inFlightRefreshPromise = null;
-    }
+    const session = this.currentSession();
+    this.requireCurrent(session);
+    session.refresh ??= this._doRefreshToken(session).finally(() => {
+      session.refresh = undefined;
+    });
+    return session.refresh;
   }
 
-  private async _doRefreshToken(): Promise<void> {
-    const userID = this.getUserID();
+  private async _doRefreshToken(session: SpotifySession): Promise<void> {
+    const { userID } = session;
     if (!userID) throw new NotAuthenticatedError();
     let hasRetriedInvalidGrant = false;
 
@@ -540,6 +656,7 @@ export class SpotifyService {
         : undefined;
       if (!refreshToken) {
         const stored = await this.dbStorage.loadCredentials(userID);
+        this.requireCurrent(session);
         refreshToken = stored.refreshToken;
       }
 
@@ -552,6 +669,7 @@ export class SpotifyService {
       const maxNetworkRetries = 10;
       let res: Response;
       for (let attempt = 0; ; attempt++) {
+        this.requireCurrent(session);
         try {
           res = await fetch("https://accounts.spotify.com/api/token", {
             method: "POST",
@@ -568,6 +686,7 @@ export class SpotifyService {
       }
 
       const data = await res!.json();
+      this.requireCurrent(session);
 
       if (res.status === 400 && data.error === "invalid_grant") {
         if (!hasRetriedInvalidGrant) {
@@ -607,7 +726,7 @@ export class SpotifyService {
         accessTokenExpiresAt: expiresAt,
       };
 
-      await this.dbStorage.saveCredentials(
+      session.saving = this.dbStorage.saveCredentials(
         data.access_token,
         newRefreshToken,
         this.cachedCredentials.scope,
@@ -615,7 +734,8 @@ export class SpotifyService {
         expiresAt,
         userID
       );
-
+      await session.saving;
+      this.requireCurrent(session);
       return;
     }
   }
@@ -667,9 +787,16 @@ export class SpotifyService {
     return token;
   }
 
-  async performPathfinderRequest(operationName: string, hash: string, variables: Record<string, any>): Promise<any> {
-    const accessToken = await this.getValidAccessToken();
+  async performPathfinderRequest(
+    operationName: string,
+    hash: string,
+    variables: Record<string, any>,
+    authorizationToken?: string,
+  ): Promise<any> {
+    const session = this.currentSession();
+    const accessToken = authorizationToken ?? await this.getValidAccessToken();
     const clientToken = await this.getClientToken();
+    this.requireCurrent(session);
 
     const res = await fetch("https://api-partner.spotify.com/pathfinder/v2/query", {
       method: "POST",
@@ -692,7 +819,9 @@ export class SpotifyService {
 
     if (res.status === 401) throw new Error("Unauthorized");
     if (!res.ok) throw new Error(`Pathfinder request failed: ${res.status}`);
-    return res.json();
+    const result = await res.json();
+    this.requireCurrent(session);
+    return result;
   }
 
   async sendSpClientCommand(endpoint: string, value: any, fromDeviceId: string, toDeviceId: string): Promise<any> {
@@ -715,12 +844,13 @@ export class SpotifyService {
     return res.status === 204 ? {} : res.json().catch(() => ({}));
   }
 
-  private async getSpotifyDisplayName(): Promise<string | null> {
+  private async getSpotifyDisplayName(authorizationToken?: string): Promise<string | null> {
     try {
       const result = await this.performPathfinderRequest(
         "profileAttributes",
         SpotifyOperationHash.profileAttributes,
-        {}
+        {},
+        authorizationToken
       );
       const profile = result?.data?.me?.profile;
       return profile?.name ?? profile?.displayName ?? null;
@@ -823,7 +953,7 @@ export class SpotifyService {
     const trackUnion = result?.data?.trackUnion;
     if (!trackUnion) return null;
 
-    const items = Array.isArray(trackUnion?.artists?.items) ? trackUnion.artists.items : [];
+    const items = this.trackArtistItems(trackUnion);
     const artists = items.map((a: any) => {
       const uri = typeof a?.uri === "string" ? a.uri : "";
       const parts = uri.split(":");
@@ -1345,6 +1475,7 @@ export class SpotifyService {
   }
 
   async handleGetUserPlaylists(params?: any): Promise<any> {
+    const session = this.currentSession();
     const offset = params?.offset ?? 0;
     const limit = params?.limit ?? 50;
     const result = await this.performPathfinderRequest("libraryV3", SpotifyOperationHash.libraryV3, {
@@ -1358,6 +1489,7 @@ export class SpotifyService {
       folderUri: null,
       includeFoldersWhenFlattening: false,
     });
+    this.requireCurrent(session);
     const lib = result?.data?.me?.libraryV3;
     if (!lib?.items) return { items: [], total: 0, offset, limit };
     const rawItems = lib.items;
@@ -1397,6 +1529,7 @@ export class SpotifyService {
         const count = await this.fetchPlaylistTrackCount(playlist.id);
         playlist.tracks = { total: count };
       } catch (error) { log.debug("Unable to enrich playlist track count", error); }
+      this.requireCurrent(session);
     }
 
     const filteredOut = rawItems.length - playlists.length;
@@ -1799,6 +1932,18 @@ export class SpotifyService {
     return result;
   }
 
+  private trackArtistItems(track: {
+    artists?: { items?: unknown[] };
+    firstArtist?: { items?: unknown[] };
+    otherArtists?: { items?: unknown[] };
+  }): unknown[] {
+    const all = track.artists?.items;
+    if (Array.isArray(all) && all.length) return all;
+    const first = track.firstArtist?.items;
+    const others = track.otherArtists?.items;
+    return [...(Array.isArray(first) ? first : []), ...(Array.isArray(others) ? others : [])];
+  }
+
   private flattenArtists(items: any[]): any[] {
     if (!Array.isArray(items)) return [];
     return items.map((a: any) => {
@@ -1826,9 +1971,9 @@ export class SpotifyService {
     const dur = track.trackDuration ?? track.duration;
     if (dur?.totalMilliseconds != null) result.duration_ms = dur.totalMilliseconds;
 
-    const artistsData = track.artists ?? track.firstArtist;
-    if (artistsData?.items) {
-      result.artists = this.flattenArtists(artistsData.items);
+    const artistItems = this.trackArtistItems(track);
+    if (artistItems.length) {
+      result.artists = this.flattenArtists(artistItems);
     }
 
     if (track.albumOfTrack) {
@@ -2103,7 +2248,11 @@ export class SpotifyService {
       topArtistsInput: { offset: 0, limit: 1, sortBy: "AFFINITY" },
       topTracksInput: { offset, limit, sortBy: "AFFINITY" },
     });
-    return this.filterResponse(result?.data?.me?.profile?.topTracks ?? result?.data?.me?.topContent ?? result);
+    const tracks = result?.data?.me?.profile?.topTracks ?? result?.data?.me?.topContent ?? result;
+    const items = (tracks?.items ?? [])
+      .map((item: any) => this.transformTrackResponse(item?.data ?? item))
+      .filter((track: any) => track?.uri);
+    return this.filterResponse({ items, total: tracks?.totalCount ?? items.length, offset, limit });
   }
 
   async handleGetRecentlyPlayed(params?: any): Promise<any> {
@@ -2259,7 +2408,7 @@ export class SpotifyService {
 
   async handleGetLyrics(params: any): Promise<any> {
     const request = normalizeLyricsRequest(params);
-    const trackId = request.contentId;
+    const trackId = request.contentId?.replace(/^spotify:track:/i, "");
     if (shouldUseSpotifyColorLyrics(trackId)) {
       try {
         const accessToken = await this.getValidAccessToken();
@@ -2309,9 +2458,9 @@ export class SpotifyService {
 
     if (data.syncedLyrics) {
       for (const line of data.syncedLyrics.split("\n")) {
-        const match = line.match(/\[(\d{2}):(\d{2})\.(\d{2})\]\s*(.*)/);
+        const match = line.match(/\[(\d{2}):(\d{2})\.(\d{2,3})\]\s*(.*)/);
         if (match) {
-          const ms = parseInt(match[1]) * 60000 + parseInt(match[2]) * 1000 + parseInt(match[3]) * 10;
+          const ms = parseInt(match[1]) * 60000 + parseInt(match[2]) * 1000 + Number(match[3].padEnd(3, "0"));
           lines.push({ words: match[4], startTimeMs: String(ms), endTimeMs: "0" });
         }
       }
@@ -2484,10 +2633,15 @@ export class SpotifyService {
           if (track.album) {
             if (track.album.name) entry.album_name = track.album.name;
             if (track.album.uri) entry.album_uri = track.album.uri;
-            const small = track.album.images?.find((s: any) => s.height === 64);
-            if (small?.url) entry.image_url = small.url;
+            const covers = track.album.images?.filter((image: { url?: string }) => image.url) ?? [];
+            const image = covers.find((cover: { height: number }) => cover.height === 64)
+              ?? covers.find((cover: { height: number }) => cover.height === 300)
+              ?? covers[0];
+            if (image) entry.image_url = image.url;
           }
           if (track.artists?.[0]?.uri) entry.artist_uri = track.artists[0].uri;
+          const names = track.artists?.map((artist: { name: string }) => artist.name).filter(Boolean);
+          if (names?.length) entry.artist_name = names.join(", ");
           return entry;
         } catch {
           log.warn(`Failed to fetch details for queue track ${trackEntry.uri}`);
@@ -2570,8 +2724,8 @@ export class SpotifyService {
       entry.album = album;
     }
 
-    const artistItems = trackUnion.artists?.items;
-    if (Array.isArray(artistItems)) {
+    const artistItems = this.trackArtistItems(trackUnion);
+    if (artistItems.length) {
       entry.artists = this.flattenArtists(artistItems);
     }
 
@@ -2637,7 +2791,7 @@ export class SpotifyService {
         is_private_session: false,
         name: d.name ?? "Unknown Device",
         type: d.device_type ?? "Unknown",
-        volume_percent: d.volume != null ? Math.round((d.volume / 65535) * 100) : null,
+        volume_percent: connectVolumePercent(d),
       };
     }
 

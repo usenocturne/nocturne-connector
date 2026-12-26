@@ -160,6 +160,26 @@ function createService(authClient: FakeAuthClient, path: string): AuthService {
   return service;
 }
 
+function holdFirstWrite(authClient: FakeAuthClient, path: string) {
+  const writing = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let first = true;
+  const service = new AuthService({
+    authClient,
+    sessionPath: path,
+    async persistSessionFile(target, data) {
+      if (first) {
+        first = false;
+        writing.resolve();
+        await release.promise;
+      }
+      writeFileSync(target, data);
+    },
+  });
+  services.push(service);
+  return { service, writing: writing.promise, release };
+}
+
 async function waitFor(predicate: () => boolean): Promise<void> {
   const deadline = Date.now() + 1_000;
   while (!predicate()) {
@@ -318,6 +338,171 @@ describe("AuthService", () => {
     expect(result.error).toBe("Unable to persist the connector session");
     expect(service.getStatus().authenticated).toBeFalse();
     expect(authClient.signOutScope).toBe("local");
+  });
+
+  test.each(["login", "sign-out"])("late session validation cannot undo a newer %s", async (action) => {
+    const path = await sessionPath();
+    const authClient = new FakeAuthClient();
+    const service = createService(authClient, path);
+    const validation = deferred<SessionResult>();
+    authClient.sessionResults.push(validation.promise);
+
+    const pending = service.setSessionFromTokens("access-a", "refresh-a");
+    await waitFor(() => authClient.setSessionCalls.length === 1);
+    if (action === "sign-out") {
+      await service.signOut();
+    } else {
+      authClient.sessionResults.push(success(session("access-b", "refresh-b", user("b"))));
+      await service.setSessionFromTokens("access-b", "refresh-b");
+    }
+    validation.resolve(success(session("access-a", "refresh-a", user("a"))));
+
+    expect((await pending).error).not.toBeNull();
+    expect(service.currentUser?.id ?? null).toBe(action === "sign-out" ? null : "b");
+    if (action === "sign-out") expect(existsSync(path)).toBeFalse();
+    else expect(JSON.parse(readFileSync(path, "utf8")).refresh_token).toBe("refresh-b");
+  });
+
+  test("a new login survives an earlier sign-out that is still draining", async () => {
+    const path = await sessionPath();
+    const authClient = new FakeAuthClient();
+    const service = createService(authClient, path);
+    const signingOut = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    authClient.signOut = async () => {
+      signingOut.resolve();
+      await release.promise;
+      return { error: null };
+    };
+    authClient.sessionResults.push(
+      success(session("access-a", "refresh-a", user("a"))),
+      success(session("access-b", "refresh-b", user("b"))),
+    );
+    await service.setSessionFromTokens("access-a", "refresh-a");
+    const logout = service.signOut();
+    await signingOut.promise;
+    const login = service.setSessionFromTokens("access-b", "refresh-b");
+    release.resolve();
+    await Promise.all([logout, login]);
+
+    expect(service.currentUser?.id).toBe("b");
+    expect(JSON.parse(readFileSync(path, "utf8")).refresh_token).toBe("refresh-b");
+  });
+
+  test("a superseded protected write cannot sign out a newer login", async () => {
+    const path = await sessionPath();
+    const authClient = new FakeAuthClient();
+    const protector = new FakeSessionProtector();
+    const protecting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const service = new AuthService({
+      authClient,
+      sessionPath: path,
+      sessionProtector: {
+        unprotect: (value) => protector.unprotect(value),
+        async protect(value) {
+          protecting.resolve();
+          await release.promise;
+          return protector.protect(value);
+        },
+      },
+    });
+    services.push(service);
+    const users: (string | null)[] = [];
+    service.onAuthStateChange((current) => users.push(current?.id ?? null));
+    authClient.sessionResults.push(
+      success(session("access-a", "refresh-a", user("a"))),
+      success(session("access-b", "refresh-b", user("b"))),
+    );
+    const first = service.setSessionFromTokens("access-a", "refresh-a");
+    await protecting.promise;
+    const second = service.setSessionFromTokens("access-b", "refresh-b");
+    await waitFor(() => authClient.setSessionCalls.length === 2);
+    release.resolve();
+    const [a, b] = await Promise.all([first, second]);
+
+    expect(b.user?.id).toBe("b");
+    expect(a.error).not.toBeNull();
+    expect(authClient.signOutScope).toBeNull();
+    expect(users).toEqual(["b"]);
+    const persisted = JSON.parse(readFileSync(path, "utf8"));
+    const saved = JSON.parse(await protector.unprotect(persisted.protected_data));
+    expect(saved.refresh_token).toBe("refresh-b");
+  });
+
+  test("a sign-out drains an in-flight pairing write without reporting a successful login", async () => {
+    const path = await sessionPath();
+    const authClient = new FakeAuthClient();
+    const { service, writing, release } = holdFirstWrite(authClient, path);
+    authClient.sessionResults.push(success(session("access-a", "refresh-a")));
+    const first = service.setSessionFromTokens("access-a", "refresh-a");
+    await writing;
+    const logout = service.signOut();
+    release.resolve();
+    await logout;
+    expect((await first).error).not.toBeNull();
+    expect(service.currentUser).toBeNull();
+    expect(existsSync(path)).toBeFalse();
+  });
+
+  test("cleanup for a failed write does not cancel a newer code awaiting redemption", async () => {
+    const path = await sessionPath();
+    const authClient = new FakeAuthClient();
+    const { service, writing, release } = holdFirstWrite(authClient, path);
+    authClient.sessionResults.push(
+      success(session("access-a", "refresh-a", user("a"))),
+      success(session("access-b", "refresh-b", user("b"))),
+    );
+    const first = service.setSessionFromTokens("access-a", "refresh-a");
+    await writing;
+    const attempt = service.beginPairing();
+    release.reject(new Error("Temporary storage failure"));
+    expect((await first).error).not.toBeNull();
+    const second = await service.setSessionFromTokens("access-b", "refresh-b", attempt);
+    expect(second.user?.id).toBe("b");
+    expect(JSON.parse(readFileSync(path, "utf8")).refresh_token).toBe("refresh-b");
+  });
+
+  test("a late token refresh cannot replace another account or revive a signed-out session", async () => {
+    const path = await sessionPath();
+    const authClient = new FakeAuthClient();
+    const service = createService(authClient, path);
+    authClient.sessionResults.push(
+      success(session("access-a", "refresh-a", user("a"))),
+      success(session("access-b", "refresh-b", user("b"))),
+    );
+    await service.setSessionFromTokens("access-a", "refresh-a");
+    await service.setSessionFromTokens("access-b", "refresh-b");
+    authClient.emit("TOKEN_REFRESHED", session("late-a", "late-refresh-a", user("a")));
+    await Bun.sleep(5);
+    expect(service.currentUser?.id).toBe("b");
+    expect(JSON.parse(readFileSync(path, "utf8")).refresh_token).toBe("refresh-b");
+
+    await service.signOut();
+    authClient.emit("TOKEN_REFRESHED", session("late-b", "late-refresh-b", user("b")));
+    await Bun.sleep(5);
+    expect(service.currentUser).toBeNull();
+    expect(existsSync(path)).toBeFalse();
+  });
+
+  test("a rotation during the restore write still finishes initialization", async () => {
+    const path = await sessionPath();
+    writeFileSync(path, JSON.stringify({ access_token: "saved", refresh_token: "original" }));
+    const authClient = new FakeAuthClient();
+    const { service, writing, release } = holdFirstWrite(authClient, path);
+    const users: (string | null)[] = [];
+    service.onAuthStateChange((current) => users.push(current?.id ?? null));
+    authClient.sessionResults.push(success(session("saved", "original")));
+    const restoring = service.initialize();
+    await writing;
+    authClient.emit("TOKEN_REFRESHED", session("new", "rotated"));
+    await waitFor(() => service.session?.refresh_token === "rotated");
+    release.resolve();
+    await restoring;
+    expect(service.isInitializing).toBeFalse();
+    expect(users).toEqual(["user-1"]);
+    await waitFor(() => JSON.parse(readFileSync(path, "utf8")).refresh_token === "rotated");
+    expect(JSON.parse(readFileSync(path, "utf8")).refresh_token).toBe("rotated");
   });
 
   test("clears identity once when runtime recovery is definitively rejected", async () => {

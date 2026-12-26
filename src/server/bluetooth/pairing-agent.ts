@@ -1,3 +1,4 @@
+import { RFCOMM_UUID } from "../config";
 import { createLogger } from "../utils/logger";
 
 const log = createLogger("PairingAgent");
@@ -16,9 +17,13 @@ export class PairingAgent {
   private bus: any = null;
   private dbusModule: any = null;
   private agentPath = "/com/usenocturne/agent";
-  private pendingResolve: (() => void) | null = null;
-  private pendingReject: ((err: any) => void) | null = null;
-  private _pendingPin: PairingPinEvent | null = null;
+  private registered = false;
+  private selection: { path: string; approved: boolean; cancelled: boolean } | null = null;
+  private pending: {
+    event: PairingPinEvent;
+    resolve: () => void;
+    reject: (error: Error) => void;
+  } | null = null;
   private onPinDisplay: ((event: PairingPinEvent) => void) | null = null;
   private onPairingCancelled: ((error?: string) => void) | null = null;
 
@@ -31,27 +36,66 @@ export class PairingAgent {
   }
 
   get pendingPin(): PairingPinEvent | null {
-    return this._pendingPin;
+    return this.pending?.event ?? null;
   }
 
-  confirmPairing(): void {
-    if (this.pendingResolve) {
-      log.info("User confirmed pairing");
-      this.pendingResolve();
-      this.pendingResolve = null;
-      this.pendingReject = null;
-      this._pendingPin = null;
-    }
+  isPairing(path: string): boolean {
+    return this.selection?.path === path;
   }
 
-  rejectPairing(): void {
-    if (this.pendingReject && this.dbusModule) {
-      log.info("User rejected pairing");
-      this.pendingReject(new this.dbusModule.DBusError("org.bluez.Error.Rejected", "User rejected pairing"));
-      this.pendingResolve = null;
-      this.pendingReject = null;
-      this._pendingPin = null;
+  pair(
+    path: string,
+    device: { Pair(): Promise<void>; CancelPairing(): Promise<void> },
+    removeBond: () => Promise<void>,
+  ): Promise<void> {
+    if (!this.registered) throw new Error("Bluetooth pairing agent is unavailable");
+    if (this.selection) throw new Error("Another pairing is already in progress");
+    const selection = { path, approved: false, cancelled: false };
+    this.selection = selection;
+    const timeout = setTimeout(() => {
+      this.cancel("Bluetooth pairing timed out");
+      void device.CancelPairing().catch((error) => log.warn("Cannot cancel timed out pairing", error));
+    }, 60_000);
+    return Promise.resolve()
+      .then(() => device.Pair())
+      .then(async () => {
+        if (selection.approved && !selection.cancelled) return;
+        await removeBond();
+        throw new Error("Pairing requires matching-code confirmation");
+      })
+      .finally(() => {
+        clearTimeout(timeout);
+        if (this.pending) this.cancel("Pairing ended before confirmation");
+        this.selection = null;
+      });
+  }
+
+  confirmPairing(requestId?: string): void {
+    if (!this.selection || !this.pending || this.pending.event.requestId !== requestId) {
+      throw new Error("Bluetooth pairing request has expired");
     }
+    this.selection.approved = true;
+    this.pending.resolve();
+    this.pending = null;
+  }
+
+  rejectPairing(requestId?: string): void {
+    if (!this.pending || this.pending.event.requestId !== requestId) {
+      throw new Error("Bluetooth pairing request has expired");
+    }
+    this.cancel("User rejected pairing");
+  }
+
+  private rejected(message = "Pairing requires matching-code confirmation"): Error {
+    return new this.dbusModule.DBusError("org.bluez.Error.Rejected", message);
+  }
+
+  private cancel(message: string): void {
+    if (!this.selection || this.selection.cancelled) return;
+    this.selection.cancelled = true;
+    this.pending?.reject(this.rejected(message));
+    this.pending = null;
+    this.onPairingCancelled?.(message);
   }
 
   private devicePathToAddress(path: string): string {
@@ -87,53 +131,51 @@ export class PairingAgent {
         }
 
         Release() {
-          log.info("Agent released");
+          agent.registered = false;
+          agent.cancel("Bluetooth pairing agent was released");
         }
-        RequestPinCode(_device: string) {
-          log.info(`PIN requested for ${_device}, returning 0000`);
-          return "0000";
-        }
-        DisplayPinCode(devicePath: string, pincode: string) {
-          log.info(`PIN code for ${devicePath}: ${pincode}`);
-        }
-        RequestPasskey(_device: string) {
-          log.info(`Passkey requested for ${_device}`);
-          return 0;
-        }
-        DisplayPasskey(devicePath: string, passkey: number, _entered: number) {
-          log.info(`Passkey for ${devicePath}: ${passkey}`);
-        }
+        RequestPinCode() { throw agent.rejected(); }
+        DisplayPinCode() { throw agent.rejected(); }
+        RequestPasskey() { throw agent.rejected(); }
+        DisplayPasskey() { throw agent.rejected(); }
+        RequestAuthorization() { throw agent.rejected(); }
         RequestConfirmation(devicePath: string, passkey: number) {
-          const address = agent.devicePathToAddress(devicePath);
-          const pin = String(passkey).padStart(6, "0");
-          log.info(`RequestConfirmation: ${pin} for device: ${devicePath}`);
+          const selection = agent.selection;
+          if (
+            !selection || selection.path !== devicePath || selection.approved ||
+            selection.cancelled || agent.pending || !Number.isInteger(passkey) ||
+            passkey < 0 || passkey > 999999
+          ) throw agent.rejected();
 
           return new Promise<void>((resolve, reject) => {
-            agent.pendingResolve = resolve;
-            agent.pendingReject = reject;
-
-            const event: PairingPinEvent = { address, name: "", pin, type: "bluetooth_pin" };
-            agent._pendingPin = event;
-
+            const event: PairingPinEvent = {
+              address: agent.devicePathToAddress(devicePath),
+              name: "",
+              pin: String(passkey).padStart(6, "0"),
+              type: "bluetooth_pin",
+              confirmationRequired: true,
+              requestId: crypto.randomUUID(),
+            };
+            agent.pending = { event, resolve, reject };
             agent.getDeviceName(devicePath).then((name) => {
+              if (agent.pending?.event !== event) return;
               event.name = name;
-              agent._pendingPin = event;
               agent.onPinDisplay?.(event);
             });
           });
         }
-        RequestAuthorization(_device: string) {
-          log.info(`Auto-authorizing ${_device}`);
-        }
-        AuthorizeService(_device: string, _uuid: string) {
-          log.info(`Auto-authorizing service ${_uuid} for ${_device}`);
+        async AuthorizeService(path: string, uuid: string) {
+          if (uuid.toLowerCase() !== RFCOMM_UUID) throw agent.rejected("Unsupported Bluetooth service");
+          const obj = await agent.bus.getProxyObject("org.bluez", path);
+          const props = obj.getInterface("org.freedesktop.DBus.Properties");
+          const paired = await props.Get("org.bluez.Device1", "Paired");
+          const selection = agent.selection;
+          if (paired.value !== true || (selection?.path === path && (!selection.approved || selection.cancelled))) {
+            throw agent.rejected("Bluetooth device is not paired");
+          }
         }
         Cancel() {
-          log.info("Pairing cancelled");
-          agent.pendingResolve = null;
-          agent.pendingReject = null;
-          agent._pendingPin = null;
-          agent.onPairingCancelled?.();
+          agent.cancel("Bluetooth pairing was cancelled");
         }
       }
 
@@ -156,16 +198,19 @@ export class PairingAgent {
 
       const obj = await this.bus.getProxyObject("org.bluez", "/org/bluez");
       const agentManager = obj.getInterface("org.bluez.AgentManager1");
-      await agentManager.RegisterAgent(this.agentPath, "KeyboardDisplay");
+      await agentManager.RegisterAgent(this.agentPath, "DisplayYesNo");
       await agentManager.RequestDefaultAgent(this.agentPath);
 
-      log.info("Pairing agent registered as default (KeyboardDisplay)");
+      this.registered = true;
+      log.info("Pairing agent registered as default (DisplayYesNo)");
     } catch (err) {
       log.warn(`Pairing agent not available: ${err}`);
     }
   }
 
   async unregister(): Promise<void> {
+    this.registered = false;
+    this.cancel("Bluetooth pairing agent was unregistered");
     if (!this.bus) return;
     try {
       const obj = await this.bus.getProxyObject("org.bluez", "/org/bluez");

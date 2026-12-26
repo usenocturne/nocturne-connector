@@ -31,6 +31,7 @@ export function createAuthRoutes(authService: AuthService, setupStateService: Se
       "/pair",
       async ({ body, set }) => {
         const { code } = body;
+        const attempt = authService.beginPairing();
         try {
           const res = await fetch(`${NOCTURNE_SITE_URL}/api/pair/redeem`, {
             method: "POST",
@@ -48,8 +49,13 @@ export function createAuthRoutes(authService: AuthService, setupStateService: Se
           }
           const result = await authService.setSessionFromTokens(
             data.access_token,
-            data.refresh_token
+            data.refresh_token,
+            attempt
           );
+          if (result.superseded) {
+            set.status = 409;
+            return { error: result.error };
+          }
           if (result.error) {
             log.error("pair: setSessionFromTokens failed", { err: result.error });
             set.status = 500;

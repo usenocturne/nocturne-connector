@@ -1,12 +1,11 @@
 import dgram from "node:dgram";
 import { createCipheriv, createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 import { createLogger } from "../utils/logger";
+import { encodeName, MDNS_ADDRESS, MDNS_PORT, readName, TYPE_A } from "../utils/mdns";
 
 const log = createLogger("SpotifyZeroconf");
 
 export const SPOTIFY_CONNECT_SERVICE = "_spotify-connect._tcp.local";
-const MDNS_ADDRESS = "224.0.0.251";
-const MDNS_PORT = 5353;
 const BROWSE_WINDOW_MS = 1_500;
 const HTTP_TIMEOUT_MS = 3_000;
 const REFRESH_INTERVAL_MS = 10_000;
@@ -14,7 +13,6 @@ const DEVICE_TTL_MS = 60_000;
 const ZEROCONF_VERSION = "2.7.1";
 const STATUS_OK = 101;
 
-const TYPE_A = 1;
 const TYPE_PTR = 12;
 const TYPE_TXT = 16;
 const TYPE_SRV = 33;
@@ -56,14 +54,6 @@ interface ZeroconfInfo {
 
 export type MdnsBrowser = (service: string, windowMs: number) => Promise<MdnsService[]>;
 
-function encodeName(name: string): Buffer {
-  const labels = name.split(".").filter(Boolean).map((label) => {
-    const bytes = Buffer.from(label, "utf8");
-    return Buffer.concat([Buffer.from([bytes.length]), bytes]);
-  });
-  return Buffer.concat([...labels, Buffer.from([0])]);
-}
-
 export function encodeMdnsQuery(questions: { name: string; type: number }[]): Buffer {
   const header = Buffer.alloc(12);
   header.writeUInt16BE(questions.length, 4);
@@ -74,29 +64,6 @@ export function encodeMdnsQuery(questions: { name: string; type: number }[]): Bu
     return Buffer.concat([encodeName(name), tail]);
   });
   return Buffer.concat([header, ...body]);
-}
-
-function readName(packet: Buffer, start: number): { name: string; next: number } {
-  const labels: string[] = [];
-  let offset = start;
-  let next = -1;
-  let jumps = 0;
-  for (;;) {
-    const length = packet[offset];
-    if (length === undefined) throw new Error("Truncated DNS name");
-    if (length === 0) {
-      return { name: labels.join("."), next: next === -1 ? offset + 1 : next };
-    }
-    if ((length & 0xc0) === 0xc0) {
-      if (++jumps > 16) throw new Error("DNS name compression loop");
-      if (next === -1) next = offset + 2;
-      offset = packet.readUInt16BE(offset) & 0x3fff;
-      continue;
-    }
-    if (offset + 1 + length > packet.length) throw new Error("Truncated DNS name");
-    labels.push(packet.toString("utf8", offset + 1, offset + 1 + length));
-    offset += length + 1;
-  }
 }
 
 function readTxt(data: Buffer): Record<string, string> {

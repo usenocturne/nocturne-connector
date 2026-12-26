@@ -354,3 +354,50 @@ describe("RPCClient", () => {
     });
   }
 });
+
+test("a reply behind a slow inbound call is delivered without another read", async () => {
+  const client = new RPCClient("test", "base64-newline");
+  const socket = new FakeSocket();
+  client.setSocket(socket);
+  const gate = Promise.withResolvers<void>();
+  client.setDelegate({
+    async onCall() { await gate.promise; return { result: true }; },
+    onEvent() {},
+    onError() {},
+    onDisconnect() {},
+  });
+  const reply = client.call("ping", {}, 300);
+  await Bun.sleep(1);
+  const sent = parseChunk(Buffer.from(socket.writes[0].toString().trim(), "base64"));
+  if (sent.status !== "success") throw new Error("missing ping");
+  const result = encode({ type: "result", id: sent.envelope.messageId, result: "pong" });
+  const received = client.handleIncomingData(Buffer.concat([
+    encodedCall("slow", {}), Buffer.from(`${result.toString("base64")}\n`),
+  ]));
+  try {
+    await expect(reply).resolves.toBe("pong");
+  } finally {
+    gate.resolve();
+    await received;
+    client.cleanup();
+  }
+});
+
+test("a failed response write is reported as a handler error", async () => {
+  const client = new RPCClient("test", "base64-newline");
+  const failure = new Error("write failed");
+  client.setSocket({ async write() { throw failure; }, end() {} });
+  const errors: Error[] = [];
+  client.setDelegate({
+    async onCall() { return { result: true }; },
+    onEvent() {},
+    onError(error) { errors.push(error); },
+    onDisconnect() {},
+  });
+  try {
+    await client.handleIncomingData(encodedCall("test", {}));
+    expect(errors).toEqual([failure]);
+  } finally {
+    client.cleanup();
+  }
+});

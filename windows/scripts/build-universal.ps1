@@ -142,6 +142,15 @@ function Sign-Artifact([string]$path) {
 Get-ChildItem $x64Root, $arm64Root -Recurse -Include *.exe, *.dll | ForEach-Object {
   Sign-Artifact $_.FullName
 }
+foreach ($root in @($x64Root, $arm64Root)) {
+  $commands = Get-ChildItem -LiteralPath $root -Recurse -Force |
+    Sort-Object FullName -Descending | ForEach-Object {
+      $relative = $_.FullName.Substring($root.Length + 1).Replace("/", "\").Replace('$', '$$')
+      $command = if ($_.PSIsContainer) { "RMDir" } else { "Delete" }
+      '{0} "$INSTDIR\{1}"' -f $command, $relative
+    }
+  Set-Content -LiteralPath "$root-uninstall.nsh" -Value $commands -Encoding UTF8
+}
 & $nsisPath "/DVERSION=$version" "/DX64ROOT=$x64Root" "/DARM64ROOT=$arm64Root" "/DOUTFILE=$output" (Join-Path $PSScriptRoot "universal-installer.nsi")
 if ($LASTEXITCODE -ne 0) {
   throw "Universal installer build failed with exit code $LASTEXITCODE."

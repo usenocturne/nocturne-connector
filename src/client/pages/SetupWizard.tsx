@@ -48,13 +48,16 @@ export function SetupWizard() {
     }
   };
 
-  useEffect(() => {
+  const refreshSpotify = useCallback(() => {
     get("/api/spotify/status")
       .then((data) =>
         setSpotifyReady(isSpotifySetupComplete(data?.authState?.status, isWindows))
       )
-      .catch(() => { });
+      .catch((error) => console.warn("Could not refresh Spotify setup status", error));
   }, [isWindows]);
+
+  useEffect(refreshSpotify, [refreshSpotify]);
+  useEvent("ws.reconnected", refreshSpotify);
 
   useEvent<{ status?: string }>(
     "spotify.auth.status",

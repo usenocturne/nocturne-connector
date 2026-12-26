@@ -7,8 +7,6 @@ import { createLogger } from "../utils/logger";
 
 const log = createLogger("AnalyticsService");
 
-const ANALYTICS_ENABLED_PATH = `${CONNECTOR_STATE_DIR}/analytics-enabled.json`;
-const ANALYTICS_PENDING_PATH = `${CONNECTOR_STATE_DIR}/analytics-pending.json`;
 const PENDING_QUEUE_LIMIT = 200;
 
 type PendingAnalyticType = "dailyActive" | "event";
@@ -80,7 +78,12 @@ export class AnalyticsService {
   private supabase: SupabaseClient;
   private _isEnabled: boolean;
 
-  constructor(supabase: SupabaseClient) {
+  private readonly enabledPath: string;
+  private readonly pendingPath: string;
+
+  constructor(supabase: SupabaseClient, stateDir = CONNECTOR_STATE_DIR) {
+    this.enabledPath = `${stateDir}/analytics-enabled.json`;
+    this.pendingPath = `${stateDir}/analytics-pending.json`;
     this.supabase = supabase;
     this._isEnabled = this.loadEnabledFlag();
   }
@@ -92,7 +95,7 @@ export class AnalyticsService {
   setEnabled(enabled: boolean): void {
     this._isEnabled = enabled;
     try {
-      atomicWriteFile(ANALYTICS_ENABLED_PATH, JSON.stringify({ enabled }));
+      atomicWriteFile(this.enabledPath, JSON.stringify({ enabled }));
     } catch (err) {
       log.warn(`Failed to persist analytics flag: ${err}`);
     }
@@ -100,8 +103,8 @@ export class AnalyticsService {
 
   private loadEnabledFlag(): boolean {
     try {
-      if (!existsSync(ANALYTICS_ENABLED_PATH)) return true;
-      const raw = readFileSync(ANALYTICS_ENABLED_PATH, "utf-8");
+      if (!existsSync(this.enabledPath)) return true;
+      const raw = readFileSync(this.enabledPath, "utf-8");
       const parsed = JSON.parse(raw);
       return typeof parsed?.enabled === "boolean" ? parsed.enabled : true;
     } catch {
@@ -169,7 +172,7 @@ export class AnalyticsService {
     const pending = this.loadQueue();
     if (pending.length === 0) return;
 
-    const remaining: PendingAnalytic[] = [];
+    const completed = new Set(pending.map((item) => item.id));
     let synced = 0;
     let dropped = 0;
 
@@ -202,11 +205,11 @@ export class AnalyticsService {
           continue;
         }
         log.warn(`Sync failed for pending analytic ${item.id}: ${err}`);
-        remaining.push(item);
+        completed.delete(item.id);
       }
     }
 
-    this.saveQueue(remaining);
+    this.saveQueue(this.loadQueue().filter((item) => !completed.has(item.id)));
     if (synced > 0) {
       log.info(`Synced ${synced} pending analytics`);
     }
@@ -231,8 +234,8 @@ export class AnalyticsService {
 
   private loadQueue(): PendingAnalytic[] {
     try {
-      if (!existsSync(ANALYTICS_PENDING_PATH)) return [];
-      const raw = readFileSync(ANALYTICS_PENDING_PATH, "utf-8");
+      if (!existsSync(this.pendingPath)) return [];
+      const raw = readFileSync(this.pendingPath, "utf-8");
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed)) return [];
       return parsed.filter(
@@ -252,16 +255,16 @@ export class AnalyticsService {
   private saveQueue(queue: PendingAnalytic[]): void {
     try {
       if (queue.length === 0) {
-        if (existsSync(ANALYTICS_PENDING_PATH)) {
+        if (existsSync(this.pendingPath)) {
           try {
-            unlinkSync(ANALYTICS_PENDING_PATH);
+            unlinkSync(this.pendingPath);
           } catch (error) {
             if (!hasErrorCode(error, "ENOENT")) log.warn("Unable to remove the completed analytics queue", error);
           }
         }
         return;
       }
-      atomicWriteFile(ANALYTICS_PENDING_PATH, JSON.stringify(queue));
+      atomicWriteFile(this.pendingPath, JSON.stringify(queue));
     } catch (err) {
       log.warn(`Failed to save pending analytics: ${err}`);
     }

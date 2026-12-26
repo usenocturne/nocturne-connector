@@ -153,3 +153,17 @@ describe("NocturneManager system media routing", () => {
     ).resolves.toEqual({ error: "Unknown method: media.control.previous" });
   });
 });
+
+test("local Spotify metadata preserves encoded plus signs in artist names", async () => {
+  const manager = new NocturneManager({ platform: "linux", bluetoothService: fakeBluetoothService() });
+  const broadcast = Promise.withResolvers<unknown>();
+  manager.setWSBroadcast((_topic, data) => broadcast.resolve(data));
+  manager.onPlayerEvent({ payloads: [{ cluster: { player_state: {
+    track: { uri: "spotify:local:Florence+%2B+Machine:Album:Song:125", metadata: {} },
+  } } }] });
+  expect(await broadcast.promise).toMatchObject({
+    payloads: [{ cluster: { player_state: { track: { metadata: {
+      artists: [{ name: "Florence + Machine" }],
+    } } } } }],
+  });
+});

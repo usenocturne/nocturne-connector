@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback, useRef } from "react";
-import { get, post } from "../api";
+import { api, get, post } from "../api";
 import { useAutoRefresh, useEvent } from "../hooks/useWebSocket";
 import { BluetoothDeviceList } from "../components/BluetoothDeviceList";
 import { Card, CardContent } from "@/components/ui/card";
@@ -39,6 +39,28 @@ interface PairingPinEvent {
   requestId?: string;
 }
 
+interface PairingSnapshot {
+  pending: boolean;
+  request: PairingPinEvent | null;
+}
+
+type DeviceAction = "pair" | "unpair" | "connect" | "disconnect";
+
+export async function runDeviceAction(
+  action: DeviceAction,
+  address: string,
+  setError: (message: string | null) => void,
+  refresh: () => Promise<void>,
+) {
+  setError(null);
+  try {
+    await post(`/api/bluetooth/${action}/${address}`);
+  } catch (error) {
+    setError(error instanceof Error ? error.message : String(error));
+  }
+  await refresh();
+}
+
 export function BluetoothPairing() {
   const { isWindows } = useConnectorPlatform();
   const [status, setStatus] = useState<any>(null);
@@ -46,10 +68,13 @@ export function BluetoothPairing() {
   const [connections, setConnections] = useState<any[]>([]);
   const [scanning, setScanning] = useState(false);
   const [pinEvent, setPinEvent] = useState<PairingPinEvent | null>(null);
-  const [decisionError, setDecisionError] = useState<string | null>(null);
-  const [submittingDecision, setSubmittingDecision] = useState(false);
+  const [decision, setDecision] = useState<{ requestId?: string; error?: string } | null>(null);
+  const currentDecision = decision?.requestId === pinEvent?.requestId ? decision : null;
+  const submittingDecision = currentDecision !== null && currentDecision.error === undefined;
+  const decisionError = currentDecision?.error;
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const refreshGenerationRef = useRef(0);
+  const pairingRevision = useRef(0);
   const [pairError, setPairError] = useState<string | null>(null);
   const [pairingAddress, setPairingAddress] = useState<string | null>(null);
   const [unpairingAddress, setUnpairingAddress] = useState<string | null>(null);
@@ -80,54 +105,48 @@ export function BluetoothPairing() {
 
   useAutoRefresh(isWindows ? WINDOWS_BT_EVENTS : BT_EVENTS, refresh);
 
-  useEvent<PairingPinEvent>("bluetooth.agent", useCallback((data) => {
-    if (data.type === "bluetooth_pin") {
-      setDecisionError(null);
-      setPinEvent(data);
-    }
-  }, []));
-
-  useEvent<{ error?: string }>("bluetooth.pairingCancelled", useCallback((event) => {
-    setPinEvent(null);
-    setPairingAddress(null);
-    if (typeof event?.error === "string" && event.error.length > 0) {
-      setPairError(event.error);
-    }
-  }, []));
-
-  useEvent("bluetooth.devicePaired", useCallback(() => {
-    setPinEvent(null);
-    setPairingAddress(null);
-    setPairError(null);
-  }, []));
-
-  useEffect(() => {
-    if (!isWindows) return;
-    let active = true;
-    get("/api/bluetooth/pairing-request").then((result) => {
-      if (active && result.pending) setPinEvent((current) => current ?? result.request);
+  const restorePairing = useCallback((event?: { address?: string; error?: string } | null) => {
+    const revision = ++pairingRevision.current;
+    api<PairingSnapshot>("/api/bluetooth/pairing-request", { cache: "no-store" }).then((result) => {
+      if (!mountedRef.current || revision !== pairingRevision.current) return;
+      setPinEvent(result.pending ? result.request : null);
+      if (result.pending) {
+        setPairError(null);
+      } else if (event) {
+        setPairingAddress(null);
+        setPairError(event.error || null);
+      }
     }).catch((error) => {
-      if (active) setPairError(`Unable to restore pairing request: ${error instanceof Error ? error.message : String(error)}`);
+      if (mountedRef.current && revision === pairingRevision.current) {
+        setPairError(`Unable to restore pairing request: ${error instanceof Error ? error.message : String(error)}`);
+      }
     });
-    return () => { active = false; };
-  }, [isWindows]);
+  }, []);
+
+  useEffect(restorePairing, [restorePairing]);
+  useEvent("ws.reconnected", restorePairing);
+  useEvent("bluetooth.agent", restorePairing);
+  useEvent("bluetooth.devicePaired", restorePairing);
+  useEvent("bluetooth.pairingCancelled", restorePairing);
+
+  const deviceAction = (action: DeviceAction) => (address: string) =>
+    runDeviceAction(action, address, setPairError, refresh);
 
   const submitDecision = async (accepted: boolean) => {
     if (!pinEvent || submittingDecision) return;
     if (accepted && pinEvent.confirmationRequired === false) { setPinEvent(null); return; }
     const requestId = pinEvent.requestId;
-    setSubmittingDecision(true);
-    setDecisionError(null);
+    const revision = pairingRevision.current;
+    setDecision({ requestId });
     try {
-      await post(`/api/bluetooth/pairing-${accepted ? "confirm" : "reject"}`, isWindows ? {
-        requestId,
-      } : undefined);
+      await post(`/api/bluetooth/pairing-${accepted ? "confirm" : "reject"}`, { requestId });
+      if (revision === pairingRevision.current) pairingRevision.current++;
       setPinEvent((current) => current?.requestId === requestId ? null : current);
       await refresh();
     } catch (error) {
-      setDecisionError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSubmittingDecision(false);
+      const message = error instanceof Error ? error.message : String(error);
+      setDecision((current) => current?.requestId === requestId ? { requestId, error: message } : current);
+      if (revision === pairingRevision.current) restorePairing({ error: message });
     }
   };
 
@@ -310,28 +329,10 @@ export function BluetoothPairing() {
         </h3>
         <BluetoothDeviceList
           devices={devices}
-          onPair={isWindows
-            ? pairDevice
-            : async (addr) => {
-                await post(`/api/bluetooth/pair/${addr}`);
-                await post(`/api/bluetooth/trust/${addr}`).catch((error) => {
-                  setPairError(error instanceof Error ? error.message : String(error));
-                });
-                refresh();
-              }}
-          onUnpair={isWindows
-            ? unpairDevice
-            : async (addr) => {
-                await post(`/api/bluetooth/unpair/${addr}`);
-                refresh();
-              }}
-          onConnect={async (addr) => { await post(`/api/bluetooth/connect/${addr}`); refresh(); }}
-          onDisconnect={isWindows
-            ? async (addr) => {
-                await post(`/api/bluetooth/disconnect/${addr}`);
-                refresh();
-              }
-            : undefined}
+          onPair={isWindows ? pairDevice : deviceAction("pair")}
+          onUnpair={isWindows ? unpairDevice : deviceAction("unpair")}
+          onConnect={deviceAction("connect")}
+          onDisconnect={isWindows ? deviceAction("disconnect") : undefined}
           busyAddress={isWindows ? unpairingAddress ?? pairingAddress : undefined}
           busyAction={unpairingAddress ? "unpair" : "pair"}
         />

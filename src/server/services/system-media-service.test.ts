@@ -30,6 +30,7 @@ class FakeHostBridge implements HostBridgeClient {
   readonly calls: Array<{ method: string; params: unknown }> = [];
   private readonly listeners = new Map<string, Set<(data: unknown) => void>>();
   volumePercent: number | null = null;
+  volumeError: Error | null = null;
   controlStatus: "ok" | "unsupported" | "disabled" = "ok";
 
   async call<TResult = unknown>(
@@ -39,6 +40,7 @@ class FakeHostBridge implements HostBridgeClient {
     this.calls.push({ method, params });
     let response: unknown = {};
     if (method === "media.get_volume") {
+      if (this.volumeError) throw this.volumeError;
       response = { volume_percent: this.volumePercent };
     } else if (method === "media.control") {
       response = { status: this.controlStatus };
@@ -108,6 +110,20 @@ describe("SystemMediaService", () => {
     ]);
     expect(service.currentVolumePercent).toBe(37);
     expect(sink.deliveries).toEqual([{ kind: "volume", volumePercent: 37 }]);
+    await service.stop();
+  });
+
+  test("a missing endpoint emits no volume until the host reports a real value", async () => {
+    const host = new FakeHostBridge();
+    host.volumeError = new Error("No audio endpoint");
+    const sink = new RecordingSink();
+    const service = new SystemMediaService(host, sink);
+    await service.start();
+    await service.replayLatest();
+    expect(sink.deliveries).toEqual([]);
+    host.emit("device.volume.update", { volume_percent: 50 });
+    await service.whenIdle();
+    expect(sink.deliveries).toEqual([{ kind: "volume", volumePercent: 50 }]);
     await service.stop();
   });
 

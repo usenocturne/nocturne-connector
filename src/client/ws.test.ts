@@ -34,3 +34,29 @@ test("a failing event subscriber cannot prevent later subscribers receiving the 
   activeSocket?.onmessage?.({ data: JSON.stringify({ type: "event", topic: "fixture", data: 42 }) });
   expect(values).toEqual([42, { topic: "fixture", value: 42 }]);
 });
+
+test("a restored websocket invalidates page data once after missing events", async () => {
+  const sockets: TestSocket[] = [];
+  class TestSocket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    readyState = 1;
+    onopen?: () => void;
+    onclose?: () => void;
+    constructor() { sockets.push(this); }
+  }
+  Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: TestSocket });
+  Object.defineProperty(globalThis, "location", { configurable: true, value: { protocol: "http:", host: "localhost" } });
+  const { connectWebSocket, subscribe } = await import("./ws");
+  let refreshes = 0;
+  cleanups.push(subscribe("ws.reconnected", () => { refreshes++; }));
+  connectWebSocket();
+  sockets[0].onopen?.();
+  expect(refreshes).toBe(0);
+  sockets[0].readyState = 3;
+  sockets[0].onclose?.();
+  connectWebSocket();
+  sockets[1].onopen?.();
+  sockets[1].readyState = 3;
+  expect(refreshes).toBe(1);
+});

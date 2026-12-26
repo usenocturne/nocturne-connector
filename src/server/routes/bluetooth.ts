@@ -47,12 +47,12 @@ export function createBluetoothRoutes(bt: BluetoothService) {
       return { pending: !!pin, request: pin };
     })
     .post("/pairing-confirm", async ({ body }) => {
-      const decision = bt.usesWindowsRouteSemantics ? pairingDecision(body) : {};
+      const decision = pairingDecision(body);
       await bt.confirmPairing(decision.requestId);
       return { success: true };
     })
     .post("/pairing-reject", async ({ body }) => {
-      const decision = bt.usesWindowsRouteSemantics ? pairingDecision(body) : {};
+      const decision = pairingDecision(body);
       await bt.rejectPairing(decision.requestId);
       return { success: true };
     })
@@ -68,7 +68,7 @@ export function createBluetoothRoutes(bt: BluetoothService) {
 export async function bluetoothConnectionsResponse(
   bt: Pick<
     BluetoothService,
-    "getConnections" | "getDevices" | "usesWindowsRouteSemantics"
+    "getConnections" | "getDevices" | "getStatus" | "usesWindowsRouteSemantics"
   >,
 ): Promise<{
   connections: Array<{
@@ -86,7 +86,9 @@ export async function bluetoothConnectionsResponse(
       })),
     };
   }
+  if (conns.size === 0) return { connections: [] };
   const devices = await bt.getDevices();
+  if (devices.length === 0 && !(await bt.getStatus()).powered) return { connections: [] };
   const names = new Map(
     devices.map((device) => [device.address.toUpperCase(), device.name]),
   );
@@ -95,7 +97,7 @@ export async function bluetoothConnectionsResponse(
     address: string;
     name: string;
   }>();
-  for (const [devicePath, connection] of conns) {
+  for (const [devicePath, connection] of bt.getConnections()) {
     const key = connection.address.toUpperCase();
     if (connections.has(key)) continue;
     connections.set(key, {

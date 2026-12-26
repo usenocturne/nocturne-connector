@@ -16,7 +16,7 @@ ShowInstDetails show
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_LANGUAGE "English"
 
-Function .onInit
+!macro DetectArchitecture
   ReadEnvStr $1 "PROCESSOR_ARCHITECTURE"
   ReadEnvStr $2 "PROCESSOR_ARCHITEW6432"
   ${If} $1 == "ARM64"
@@ -34,6 +34,14 @@ Function .onInit
     MessageBox MB_ICONSTOP "Nocturne Connector requires Windows x64 or ARM64."
     Abort
   ${EndIf}
+!macroend
+
+Function .onInit
+  !insertmacro DetectArchitecture
+FunctionEnd
+
+Function un.onInit
+  !insertmacro DetectArchitecture
 FunctionEnd
 
 Section "Nocturne Connector" SecMain
@@ -66,5 +74,10 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\Nocturne Connector\Nocturne Connector.lnk"
   RMDir "$SMPROGRAMS\Nocturne Connector"
   Delete "$INSTDIR\Uninstall.exe"
-  RMDir /r "$INSTDIR"
+  ${If} $0 == "arm64"
+    !include "${ARM64ROOT}-uninstall.nsh"
+  ${Else}
+    !include "${X64ROOT}-uninstall.nsh"
+  ${EndIf}
+  RMDir "$INSTDIR"
 SectionEnd

@@ -9,7 +9,7 @@ const log = createLogger("RPCClient");
 
 export interface RPCClientDelegate {
   onCall(id: string, method: string, params: unknown): Promise<{ result?: unknown; error?: string }>;
-  onEvent(topic: string, data: unknown): void;
+  onEvent(topic: string, data: unknown, source: RPCClient): void;
   onError(error: Error): void;
   onDisconnect(): void;
 }
@@ -34,6 +34,14 @@ interface SendWaiter {
 
 const MAX_RETAINED_MESSAGES = 32;
 const RETAINED_MESSAGE_TTL_MS = 2 * 60_000;
+
+function decodeUnframed(data: Buffer): RPCMessage | null {
+  try {
+    return decode(data);
+  } catch {
+    return null;
+  }
+}
 
 export class RPCClient {
   private socket: { write(data: Buffer | Uint8Array): Promise<void>; end(): void } | null = null;
@@ -76,18 +84,32 @@ export class RPCClient {
 
   async handleIncomingData(data: Buffer): Promise<void> {
     this.inputBuffer = Buffer.concat([this.inputBuffer, data]);
-    await this.processInputBuffer();
-  }
-
-  private async processInputBuffer(): Promise<void> {
+    const messages: RPCMessage[] = [];
     if (this.wireFormat === "base64-newline") {
-      await this.processBase64Lines();
+      this.processBase64Lines(messages);
     } else {
-      await this.processChunked();
+      this.processChunked(messages);
+    }
+
+    const ordered: RPCMessage[] = [];
+    for (const message of messages) {
+      if (message.type === "result" || message.type === "error") {
+        await this.handleMessage(message);
+      } else {
+        ordered.push(message);
+      }
+    }
+    for (const message of ordered) {
+      try {
+        await this.handleMessage(message);
+      } catch (error) {
+        if (!this.delegate) throw error;
+        this.delegate.onError(error instanceof Error ? error : new Error(String(error)));
+      }
     }
   }
 
-  private async processBase64Lines(): Promise<void> {
+  private processBase64Lines(messages: RPCMessage[]): void {
     while (true) {
       const newlineIdx = this.inputBuffer.indexOf(0x0a);
       if (newlineIdx === -1) break;
@@ -105,19 +127,17 @@ export class RPCClient {
         continue;
       }
 
-      try {
-        const msg = decode(decoded);
-        await this.handleMessage(msg);
+      const direct = decodeUnframed(decoded);
+      if (direct) {
+        messages.push(direct);
         continue;
-      } catch {
       }
 
       const result = parseChunk(decoded);
       if (result.status === "success") {
         if (result.envelope.total === 1) {
           try {
-            const msg = decode(result.payload);
-            await this.handleMessage(msg);
+            messages.push(decode(result.payload));
           } catch (err) {
             log.error(`Failed to decode chunk payload: ${err}`);
           }
@@ -130,8 +150,7 @@ export class RPCClient {
           );
           if (assembled) {
             try {
-              const msg = decode(assembled);
-              await this.handleMessage(msg);
+              messages.push(decode(assembled));
             } catch (err) {
               log.error(`Failed to decode assembled message: ${err}`);
             }
@@ -143,14 +162,13 @@ export class RPCClient {
     }
   }
 
-  private async processChunked(): Promise<void> {
+  private processChunked(messages: RPCMessage[]): void {
     while (this.inputBuffer.length > 0) {
-      try {
-        const msg = decode(this.inputBuffer);
+      const direct = decodeUnframed(this.inputBuffer);
+      if (direct) {
         this.inputBuffer = Buffer.alloc(0);
-        await this.handleMessage(msg);
+        messages.push(direct);
         continue;
-      } catch {
       }
 
       const result = parseChunk(this.inputBuffer);
@@ -168,8 +186,7 @@ export class RPCClient {
 
       if (result.envelope.total === 1) {
         try {
-          const msg = decode(result.payload);
-          await this.handleMessage(msg);
+          messages.push(decode(result.payload));
         } catch (err) {
           log.error(`Failed to decode message: ${err}`);
         }
@@ -182,8 +199,7 @@ export class RPCClient {
         );
         if (assembled) {
           try {
-            const msg = decode(assembled);
-            await this.handleMessage(msg);
+            messages.push(decode(assembled));
           } catch (err) {
             log.error(`Failed to decode assembled message: ${err}`);
           }
@@ -216,7 +232,7 @@ export class RPCClient {
       }
       case "event": {
         const m = msg as RPCEventMessage;
-        this.delegate?.onEvent(m.topic, m.data);
+        this.delegate?.onEvent(m.topic, m.data, this);
         break;
       }
       case "call": {

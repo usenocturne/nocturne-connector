@@ -20,6 +20,11 @@ import { dirname } from "path";
 import { createResilientAuthFetch } from "../utils/resilient-auth-fetch";
 
 const log = createLogger("AuthService");
+const supersededPairing = {
+  user: null,
+  error: "A newer sign-in or sign-out replaced this pairing request.",
+  superseded: true,
+};
 
 interface AuthOperationError {
   message: string;
@@ -174,7 +179,8 @@ export class AuthService {
   private restoreCancelled = false;
   private restoreGeneration = 0;
   private runtimeRecoveryActive = false;
-  private explicitSignOut = false;
+  private signingOut: Promise<{ error: string | null }> | null = null;
+  private pairingGeneration = 0;
   private authEventGeneration = 0;
   private persistRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private persistRetryAttempt = 0;
@@ -241,15 +247,16 @@ export class AuthService {
 
   private setupAuthStateListener(): void {
     const { data } = this.authClient.onAuthStateChange((event, session) => {
-      const wasExplicitSignOut = this.explicitSignOut;
+      if (this.signingOut) return;
       const recoveryWasActive = this.runtimeRecoveryActive;
       const eventGeneration = this.authEventGeneration;
       setTimeout(() => {
-        if (eventGeneration !== this.authEventGeneration || wasExplicitSignOut) return;
+        if (eventGeneration !== this.authEventGeneration) return;
         if (event === "TOKEN_REFRESHED" && session) {
+          if (session.user.id !== this._currentUser?.id) return;
           log.info("Supabase token auto-refreshed, persisting new session");
+          if (this.runtimeRecoveryActive) this.cancelRestoreRetry();
           this.runtimeRecoveryActive = false;
-          this.cancelRestoreRetry();
           this._session = session;
           this._currentUser = session.user;
           void this.persistSession(true);
@@ -264,6 +271,7 @@ export class AuthService {
 
   destroy(): void {
     this.restoreCancelled = true;
+    this.pairingGeneration++;
     this.authEventGeneration++;
     if (this.restoreRetryTimer) {
       clearTimeout(this.restoreRetryTimer);
@@ -366,6 +374,7 @@ export class AuthService {
         this._currentUser = sessionData.session.user;
         this.runtimeRecoveryActive = false;
         await this.persistSession(true);
+        if (this.restoreCancelled || generation !== this.restoreGeneration) return;
         const suffix = attempt > 0 ? ` (after ${attempt} retries)` : "";
         log.info(`Restored session for user: ${this._currentUser.id}${suffix}`);
         this._isInitializing = false;
@@ -511,25 +520,37 @@ export class AuthService {
     }
   }
 
+  beginPairing(): number {
+    return ++this.pairingGeneration;
+  }
+
   async setSessionFromTokens(
     accessToken: string,
-    refreshToken: string
-  ): Promise<{ user: User | null; error: string | null }> {
-    this.authEventGeneration++;
+    refreshToken: string,
+    attempt = this.beginPairing()
+  ): Promise<{ user: User | null; error: string | null; superseded?: boolean }> {
+    if (this.signingOut) await this.signingOut;
+    if (attempt !== this.pairingGeneration || this.restoreCancelled) return supersededPairing;
+
+    const generation = ++this.authEventGeneration;
     const { data, error } = await this.authClient.setSession({
       access_token: accessToken,
       refresh_token: refreshToken,
     });
+    if (generation !== this.authEventGeneration) return supersededPairing;
     if (error) {
       return { user: null, error: error.message };
     }
     this.cancelRestoreRetry();
+    this.runtimeRecoveryActive = false;
     this._session = data.session;
     this._currentUser = data.session?.user ?? null;
     this._isInitializing = false;
     if (this._session) {
-      if (!(await this.persistSession(false))) {
-        await this.signOut();
+      const persisted = await this.persistSession(false);
+      if (generation !== this.authEventGeneration) return supersededPairing;
+      if (!persisted) {
+        await this.clearSession();
         return { user: null, error: "Unable to persist the connector session" };
       }
     }
@@ -537,12 +558,24 @@ export class AuthService {
     return { user: this._currentUser, error: null };
   }
 
-  async signOut(): Promise<{ error: string | null }> {
+  signOut(): Promise<{ error: string | null }> {
+    this.pairingGeneration++;
+    return this.clearSession();
+  }
+
+  private clearSession(): Promise<{ error: string | null }> {
+    if (this.signingOut) return this.signingOut;
     this.authEventGeneration++;
     this.cancelRestoreRetry();
     this.cancelPersistRetry();
     this.runtimeRecoveryActive = false;
-    this.explicitSignOut = true;
+    this.signingOut = Promise.resolve()
+      .then(() => this.signOutLocally())
+      .finally(() => { this.signingOut = null; });
+    return this.signingOut;
+  }
+
+  private async signOutLocally(): Promise<{ error: string | null }> {
     let signOutError: string | null = null;
     try {
       const { error } = await this.authClient.signOut({ scope: "local" });
@@ -551,7 +584,6 @@ export class AuthService {
       signOutError = err instanceof Error ? err.message : String(err);
       log.warn(`Supabase local sign-out failed; local state will still be cleared: ${signOutError}`);
     } finally {
-      this.explicitSignOut = false;
       this.clearAuthenticatedState();
       await this.persistQueue;
       this.clearPersistedSession();

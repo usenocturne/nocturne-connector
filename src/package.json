@@ -4,15 +4,14 @@
   "type": "module",
   "scripts": {
     "dev": "concurrently \"bun run dev:server\" \"bun run dev:client\"",
-    "dev:server": "bun run --watch server/index.ts",
+    "dev:server": "PORT=20574 bun run --watch server/index.ts",
     "dev:client": "vite",
-    "build": "vite build",
+    "build": "bun --bun vite build",
     "start": "bun run server/index.ts",
     "check": "tsc --noEmit",
     "lint": "tsc --noEmit --noUnusedLocals --noUnusedParameters"
   },
   "dependencies": {
-    "@elysiajs/cors": "^1.2.0",
     "@elysiajs/static": "^1.2.0",
     "@msgpack/msgpack": "^3.0.0",
     "@radix-ui/react-slot": "^1.2.4",

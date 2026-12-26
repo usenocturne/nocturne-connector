@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { SpotifyService } from "./spotify-service";
+import { SpotifyService } from "./spotify-service";
+import { SpotifyDatabaseStorage } from "./spotify-database";
 import { SpotifyWebSocketService } from "./spotify-websocket";
 
 const originalWebSocket = globalThis.WebSocket;
@@ -68,4 +69,32 @@ describe("Spotify dealer reconnect", () => {
     expect(second.closed).toBeFalse();
     service.disconnect();
   });
+});
+
+test("a failed initial dealer lookup retries and a failed health reconnect retries too", async () => {
+  Object.defineProperty(globalThis, "WebSocket", { configurable: true, writable: true, value: FakeWebSocket });
+  let lookups = 0;
+  globalThis.fetch = Object.assign(async () => {
+    if (++lookups === 1) throw new Error("offline");
+    return Response.json({ dealer: ["dealer.example:443"], spclient: ["spclient.example:443"] });
+  }, { preconnect: (_url: string | URL) => undefined });
+  let attempts = 0;
+  const spotify = new SpotifyService(new SpotifyDatabaseStorage(), () => "user", undefined, false);
+  spotify.getValidAccessToken = async () => {
+    if (++attempts === 2) throw new Error("temporarily offline");
+    return "fixture";
+  };
+  const service = new SpotifyWebSocketService(spotify);
+  service["reconnectBaseDelay"] = 5;
+  try {
+    await expect(service.connect()).rejects.toThrow("offline");
+    await Bun.sleep(30);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    FakeWebSocket.instances[0].onopen?.();
+    await expect(service.reconnect()).rejects.toThrow("temporarily offline");
+    await Bun.sleep(30);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+  } finally {
+    service.disconnect();
+  }
 });

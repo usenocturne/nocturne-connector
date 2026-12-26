@@ -4,6 +4,32 @@ import { SpotifyService } from "./spotify-service";
 
 const originalFetch = globalThis.fetch;
 
+describe("Connect playback volume", () => {
+  const adjustable = { capabilities: { volume_steps: 64 } };
+
+  for (const [name, device, expected] of [
+    ["muted with an omitted level", adjustable, 0],
+    ["explicit mute", { volume: 0 }, 0],
+    ["low", { volume: 6553 }, 10],
+    ["half", { volume: 32768 }, 50],
+    ["maximum", { volume: 65535 }, 100],
+    ["fixed", { capabilities: { volume_steps: 0 } }, null],
+    ["unavailable", {}, null],
+    ["null", { ...adjustable, volume: null }, null],
+    ["malformed", { ...adjustable, volume: "100" }, null],
+    ["out of range", { volume: 65536 }, null],
+  ] as const) {
+    test(name, () => {
+      const state = serviceWithToken().transformConnectState({
+        active_device_id: "desktop",
+        devices: { desktop: device },
+        player_state: { track: { uri: "spotify:track:playing" } },
+      });
+      expect(state.device.volume_percent).toBe(expected);
+    });
+  }
+});
+
 afterEach(() => {
   globalThis.fetch = originalFetch;
 });

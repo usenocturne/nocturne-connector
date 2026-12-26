@@ -1,10 +1,7 @@
-use crate::bridge::BridgeServer;
+use crate::bridge::{log_bridge as log_native, BridgeServer};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
-use std::path::PathBuf;
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -27,7 +24,7 @@ use windows::Win32::Devices::Bluetooth::{
     BLUETOOTH_RADIO_INFO, BTHPROTO_RFCOMM, NS_BTH, SOCKADDR_BTH, SOL_RFCOMM, SO_BTH_AUTHENTICATE,
     SO_BTH_ENCRYPT,
 };
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_HANDLE, ERROR_NO_MORE_ITEMS, HANDLE};
 use windows::Win32::Networking::WinSock::{
     accept, bind, closesocket, connect, getsockname, listen, recv, send, setsockopt, socket,
     WSAGetLastError, WSASetServiceW, WSAStartup, CSADDR_INFO, RNRSERVICE_REGISTER, SEND_RECV_FLAGS,
@@ -44,11 +41,11 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub struct WindowsBluetoothState {
     inner: Arc<Mutex<Inner>>,
+    radio_probe: Arc<Mutex<()>>,
 }
 
 struct Inner {
     bridge: Option<BridgeServer>,
-    radio: Option<usize>,
     radio_address: String,
     discovering: bool,
     discovery_generation: u64,
@@ -74,12 +71,83 @@ struct PendingPairing {
     decision: SyncSender<bool>,
 }
 
+struct Radio {
+    handle: HANDLE,
+    address: String,
+}
+
+impl Drop for Radio {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+impl Radio {
+    fn open() -> Result<Option<Self>, String> {
+        startup_winsock()?;
+        let params = BLUETOOTH_FIND_RADIO_PARAMS {
+            dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
+        };
+        let mut handle = HANDLE::default();
+        let finder = match unsafe { BluetoothFindFirstRadio(&params, &mut handle) } {
+            Ok(finder) => finder,
+            Err(error) if error.code() == ERROR_NO_MORE_ITEMS.to_hresult() => return Ok(None),
+            Err(error) => return Err(format!("Unable to enumerate Bluetooth radios: {error}")),
+        };
+        let mut radio = Self {
+            handle,
+            address: String::new(),
+        };
+        unsafe { BluetoothFindRadioClose(finder) }.map_err(|error| error.to_string())?;
+        let mut info = BLUETOOTH_RADIO_INFO {
+            dwSize: std::mem::size_of::<BLUETOOTH_RADIO_INFO>() as u32,
+            ..Default::default()
+        };
+        let result = unsafe { BluetoothGetRadioInfo(handle, &mut info) };
+        if result != 0 {
+            return Err(format!(
+                "Unable to read Bluetooth radio information: {result}"
+            ));
+        }
+        radio.address = format_address(unsafe { info.address.Anonymous.ullLong });
+        Ok(Some(radio))
+    }
+
+    fn devices(&self) -> windows::core::Result<Vec<Value>> {
+        let search = passive_device_search_params(self.handle);
+        let mut info = BLUETOOTH_DEVICE_INFO {
+            dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+            ..Default::default()
+        };
+        let mut discovered = Vec::new();
+        let end = match unsafe { BluetoothFindFirstDevice(&search, &mut info) } {
+            Ok(finder) => {
+                let end = loop {
+                    discovered.push(device_json(&info));
+                    if let Err(error) = unsafe { BluetoothFindNextDevice(finder, &mut info) } {
+                        break error;
+                    }
+                };
+                unsafe { BluetoothFindDeviceClose(finder) }?;
+                end
+            }
+            Err(error) => error,
+        };
+        if end.code() != ERROR_NO_MORE_ITEMS.to_hresult() {
+            return Err(end);
+        }
+        Ok(discovered)
+    }
+}
+
 impl WindowsBluetoothState {
     pub fn new() -> Self {
         Self {
+            radio_probe: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(Inner {
                 bridge: None,
-                radio: None,
                 radio_address: String::new(),
                 discovering: false,
                 discovery_generation: 0,
@@ -203,8 +271,11 @@ impl WindowsBluetoothState {
                 self.ensure_radio()?;
                 Ok(json!({ "status": "ok" }))
             }
-            "bluetooth.get_status" => Ok(self.status()),
-            "bluetooth.get_devices" => Ok(json!(self.get_devices()?)),
+            "bluetooth.get_status" => {
+                self.refresh_radio()?;
+                Ok(self.status())
+            }
+            "bluetooth.get_devices" => Ok(json!(self.get_devices(true)?)),
             "bluetooth.set_power" => Ok(json!({ "status": "ok" })),
             "bluetooth.set_discoverable" => {
                 self.set_discoverable(
@@ -225,6 +296,7 @@ impl WindowsBluetoothState {
                 Ok(json!({ "status": "ok" }))
             }
             "bluetooth.start_discovery" => {
+                self.ensure_radio()?;
                 self.start_discovery();
                 Ok(json!({ "status": "ok" }))
             }
@@ -285,56 +357,43 @@ impl WindowsBluetoothState {
         }
     }
 
-    fn ensure_radio(&self) -> Result<(), String> {
-        let existing_radio = self.inner.lock().ok().and_then(|inner| inner.radio);
-        if let Some(existing_radio) = existing_radio {
-            let mut info = BLUETOOTH_RADIO_INFO {
-                dwSize: std::mem::size_of::<BLUETOOTH_RADIO_INFO>() as u32,
-                ..Default::default()
-            };
-            let result = unsafe {
-                BluetoothGetRadioInfo(HANDLE(existing_radio as *mut std::ffi::c_void), &mut info)
-            };
-            if result == 0 {
-                return Ok(());
-            }
-            unsafe {
-                let _ = CloseHandle(HANDLE(existing_radio as *mut std::ffi::c_void));
-            }
-            if let Ok(mut inner) = self.inner.lock() {
-                inner.radio = None;
-                inner.radio_address.clear();
+    fn refresh_radio(&self) -> Result<Option<Radio>, String> {
+        let _probe = self
+            .radio_probe
+            .lock()
+            .map_err(|_| "Bluetooth probe is poisoned".to_string())?;
+        let radio = Radio::open()?;
+        self.update_radio(radio.as_ref())?;
+        Ok(radio)
+    }
+
+    fn update_radio(&self, radio: Option<&Radio>) -> Result<(), String> {
+        let address = radio.map_or("", |radio| radio.address.as_str());
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "Bluetooth state is poisoned".to_string())?;
+        if inner.radio_address == address {
+            return Ok(());
+        }
+        let had_radio = !inner.radio_address.is_empty();
+        inner.radio_address = address.to_owned();
+        drop(inner);
+        if had_radio {
+            self.reset_routes();
+        }
+        if let Some(radio) = radio {
+            if let Err(error) = Self::set_radio_pairable(radio.handle, true) {
+                eprintln!("Unable to restore Bluetooth pairability: {error}");
             }
         }
-        startup_winsock()?;
-        let params = BLUETOOTH_FIND_RADIO_PARAMS {
-            dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
-        };
-        let mut radio = HANDLE::default();
-        let finder = unsafe { BluetoothFindFirstRadio(&params, &mut radio) }
-            .map_err(|error| format!("No Windows Bluetooth radio is available: {error}"))?;
-        let mut info = BLUETOOTH_RADIO_INFO {
-            dwSize: std::mem::size_of::<BLUETOOTH_RADIO_INFO>() as u32,
-            ..Default::default()
-        };
-        let result = unsafe { BluetoothGetRadioInfo(radio, &mut info) };
-        unsafe {
-            let _ = BluetoothFindRadioClose(finder);
-        }
-        if result != 0 {
-            unsafe {
-                CloseHandle(radio).ok();
-            }
-            return Err(format!(
-                "Unable to read Bluetooth radio information: {result}"
-            ));
-        }
-        let address = unsafe { info.address.Anonymous.ullLong };
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.radio = Some(radio.0 as usize);
-            inner.radio_address = format_address(address);
-        }
+        self.stop_discovery();
         Ok(())
+    }
+
+    fn ensure_radio(&self) -> Result<Radio, String> {
+        self.refresh_radio()?
+            .ok_or_else(|| "No Windows Bluetooth radio is available".to_string())
     }
 
     fn status(&self) -> Value {
@@ -343,67 +402,46 @@ impl WindowsBluetoothState {
             Err(_) => return json!({ "powered": false, "discovering": false, "address": "" }),
         };
         json!({
-            "powered": inner.radio.is_some(),
+            "powered": !inner.radio_address.is_empty(),
             "discovering": inner.discovering,
             "address": inner.radio_address,
         })
     }
 
-    fn enumerate_devices(&self) -> Result<Vec<Value>, String> {
-        self.ensure_radio()?;
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_| "Bluetooth state is poisoned".to_string())?;
-        drop(inner);
-        let search = passive_device_search_params();
-        let mut info = BLUETOOTH_DEVICE_INFO {
-            dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
-            ..Default::default()
+    fn get_devices(&self, allow_cache: bool) -> Result<Vec<Value>, String> {
+        let Some(mut radio) = self.refresh_radio()? else {
+            return Ok(Vec::new());
         };
-        let mut discovered = Vec::new();
-        if let Ok(finder) = unsafe { BluetoothFindFirstDevice(&search, &mut info) } {
-            loop {
-                discovered.push(device_json(&info));
-                if unsafe { BluetoothFindNextDevice(finder, &mut info) }.is_err() {
-                    break;
-                }
+        let generation = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| "Bluetooth state is poisoned".to_string())?;
+            if allow_cache && inner.discovering {
+                return Ok(inner.devices.values().cloned().collect());
             }
-            unsafe {
-                BluetoothFindDeviceClose(finder).ok();
+            inner.route_generation
+        };
+        let discovered = match radio.devices() {
+            Err(err) if err.code() == ERROR_INVALID_HANDLE.to_hresult() => {
+                let Some(fresh) = self.refresh_radio()? else {
+                    return Ok(Vec::new());
+                };
+                radio = fresh;
+                radio.devices()
             }
+            result => result,
         }
+        .map_err(|err| format!("Bluetooth enumeration failed: {err}"))?;
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| "Bluetooth state is poisoned".to_string())?;
-        for device in discovered {
-            if let Some(address) = device
-                .get("address")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-            {
-                let merged = merge_device(inner.devices.get(&address), device);
-                inner.devices.insert(address, merged);
-            }
+        if generation != inner.route_generation || inner.radio_address != radio.address {
+            return Ok(Vec::new());
         }
+        apply_device_snapshot(&mut inner.devices, discovered);
         Ok(inner.devices.values().cloned().collect())
-    }
-
-    fn get_devices(&self) -> Result<Vec<Value>, String> {
-        let discovering = self
-            .inner
-            .lock()
-            .map(|inner| inner.discovering)
-            .map_err(|_| "Bluetooth state is poisoned".to_string())?;
-        if discovering {
-            return self
-                .inner
-                .lock()
-                .map(|inner| inner.devices.values().cloned().collect())
-                .map_err(|_| "Bluetooth state is poisoned".to_string());
-        }
-        self.enumerate_devices()
     }
 
     fn prune_unpaired_cache(&self) {
@@ -457,7 +495,7 @@ impl WindowsBluetoothState {
             let added = TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(
                 move |_sender, information| {
                     if let Some(information) = information.as_ref() {
-                        state.ingest_winrt_device(information, low_energy);
+                        state.ingest_winrt_device(information, low_energy, generation);
                     }
                     Ok(())
                 },
@@ -470,7 +508,7 @@ impl WindowsBluetoothState {
             let updated = TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(
                 move |_sender, update| {
                     if let Some(update) = update.as_ref() {
-                        state.ingest_winrt_update(update, low_energy);
+                        state.ingest_winrt_update(update, low_energy, generation);
                     }
                     Ok(())
                 },
@@ -483,7 +521,7 @@ impl WindowsBluetoothState {
             let removed = TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(
                 move |_sender, update| {
                     if let Some(update) = update.as_ref() {
-                        state.remove_winrt_device(update);
+                        state.remove_winrt_device(update, generation);
                     }
                     Ok(())
                 },
@@ -564,13 +602,21 @@ impl WindowsBluetoothState {
         }
     }
 
-    fn ingest_winrt_device(&self, information: &DeviceInformation, low_energy: bool) {
+    fn ingest_winrt_device(
+        &self,
+        information: &DeviceInformation,
+        low_energy: bool,
+        generation: u64,
+    ) {
         let Some((address, device)) = resolve_winrt_device(information, low_energy) else {
             return;
         };
         let id = information.Id().ok().map(|id| id.to_string());
         let (bridge, topic, device) = match self.inner.lock() {
             Ok(mut inner) => {
+                if !inner.discovering || inner.discovery_generation != generation {
+                    return;
+                }
                 if inner
                     .removing_addresses
                     .contains(&address.to_ascii_uppercase())
@@ -604,21 +650,29 @@ impl WindowsBluetoothState {
         }
     }
 
-    fn ingest_winrt_update(&self, update: &DeviceInformationUpdate, low_energy: bool) {
+    fn ingest_winrt_update(
+        &self,
+        update: &DeviceInformationUpdate,
+        low_energy: bool,
+        generation: u64,
+    ) {
         let Ok(id) = update.Id() else { return };
         let Ok(information) =
             DeviceInformation::CreateFromIdAsync(&id).and_then(|operation| operation.get())
         else {
             return;
         };
-        self.ingest_winrt_device(&information, low_energy);
+        self.ingest_winrt_device(&information, low_energy, generation);
     }
 
-    fn remove_winrt_device(&self, update: &DeviceInformationUpdate) {
+    fn remove_winrt_device(&self, update: &DeviceInformationUpdate, generation: u64) {
         let Ok(id) = update.Id() else { return };
         let id = id.to_string();
         let (bridge, removed) = match self.inner.lock() {
             Ok(mut inner) => {
+                if !inner.discovering || inner.discovery_generation != generation {
+                    return;
+                }
                 let address = inner
                     .winrt_ids
                     .iter()
@@ -657,16 +711,8 @@ impl WindowsBluetoothState {
     }
 
     fn set_discoverable(&self, enabled: bool) -> Result<(), String> {
-        self.ensure_radio()?;
-        let radio = self
-            .inner
-            .lock()
-            .map_err(|_| "Bluetooth state is poisoned".to_string())?
-            .radio;
-        let Some(radio) = radio else {
-            return Err("Bluetooth radio is unavailable".to_string());
-        };
-        let radio = HANDLE(radio as *mut std::ffi::c_void);
+        let current = self.ensure_radio()?;
+        let radio = current.handle;
         if unsafe { BluetoothIsDiscoverable(Some(radio)) }.as_bool() == enabled {
             return Ok(());
         }
@@ -692,16 +738,10 @@ impl WindowsBluetoothState {
     }
 
     fn set_pairable(&self, enabled: bool) -> Result<(), String> {
-        self.ensure_radio()?;
-        let radio = self
-            .inner
-            .lock()
-            .map_err(|_| "Bluetooth state is poisoned".to_string())?
-            .radio;
-        let Some(radio) = radio else {
-            return Err("Bluetooth radio is unavailable".to_string());
-        };
-        let radio = HANDLE(radio as *mut std::ffi::c_void);
+        Self::set_radio_pairable(self.ensure_radio()?.handle, enabled)
+    }
+
+    fn set_radio_pairable(radio: HANDLE, enabled: bool) -> Result<(), String> {
         if unsafe { BluetoothIsConnectable(Some(radio)) }.as_bool() == enabled {
             return Ok(());
         }
@@ -765,12 +805,14 @@ impl WindowsBluetoothState {
                     .lock()
                     .map(|inner| inner.devices.clone())
                     .unwrap_or_default();
-                if let Err(error) = state.enumerate_devices() {
+                if let Err(error) = state.get_devices(false) {
                     eprintln!("Windows Bluetooth enumeration failed: {error}");
                 }
                 let (bridge, current) = match state.inner.lock() {
-                    Ok(inner) => (inner.bridge.clone(), inner.devices.clone()),
-                    Err(_) => (None, HashMap::new()),
+                    Ok(inner) if inner.discovering && inner.discovery_generation == generation => {
+                        (inner.bridge.clone(), inner.devices.clone())
+                    }
+                    _ => break,
                 };
                 if let Some(bridge) = bridge {
                     for (address, device) in current {
@@ -1483,32 +1525,8 @@ fn register_service(channel: u32) -> Result<(), String> {
 fn monitor_loop(state: WindowsBluetoothState) {
     loop {
         thread::sleep(Duration::from_secs(2));
-        let (was_powered, previous_radio, previous_address, bridge) = match state.inner.lock() {
-            Ok(inner) => (
-                inner.radio.is_some(),
-                inner.radio,
-                inner.radio_address.clone(),
-                inner.bridge.clone(),
-            ),
-            Err(_) => continue,
-        };
-        let is_powered = state.ensure_radio().is_ok();
-        let (current_radio, current_address) = state
-            .inner
-            .lock()
-            .map(|inner| (inner.radio, inner.radio_address.clone()))
-            .unwrap_or((None, String::new()));
-        let radio_changed = previous_radio != current_radio;
-        if was_powered != is_powered || radio_changed || previous_address != current_address {
-            state.reset_routes();
-            if is_powered && radio_changed {
-                if let Err(error) = state.set_pairable(true) {
-                    eprintln!("Unable to restore Bluetooth pairability: {error}");
-                }
-            }
-            if let Some(bridge) = bridge {
-                bridge.emit("bluetooth.adapter_status", state.status());
-            }
+        if let Err(error) = state.refresh_radio() {
+            eprintln!("Unable to refresh Bluetooth radio: {error}");
         }
     }
 }
@@ -1959,26 +1977,6 @@ fn startup_winsock() -> Result<(), String> {
     }
 }
 
-fn log_native(message: &str) {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Nocturne")
-        .join("Connector")
-        .join("logs");
-    if fs::create_dir_all(&base).is_err() {
-        return;
-    }
-    let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(base.join("host.log"))
-    else {
-        return;
-    };
-    let _ = writeln!(file, "{message}");
-}
-
 fn device_json(info: &BLUETOOTH_DEVICE_INFO) -> Value {
     let address = unsafe { info.Address.Anonymous.ullLong };
     let name = String::from_utf16_lossy(&info.szName)
@@ -1993,6 +1991,24 @@ fn device_json(info: &BLUETOOTH_DEVICE_INFO) -> Value {
         "rssi": -100,
         "icon": "computer",
     })
+}
+
+fn apply_device_snapshot(devices: &mut HashMap<String, Value>, discovered: Vec<Value>) {
+    for cached in devices.values_mut() {
+        for flag in ["paired", "trusted", "connected"] {
+            cached[flag] = Value::Bool(false);
+        }
+    }
+    for device in discovered {
+        if let Some(address) = device
+            .get("address")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+        {
+            let merged = merge_device(devices.get(&address), device);
+            devices.insert(address, merged);
+        }
+    }
 }
 
 fn merge_device(existing: Option<&Value>, incoming: Value) -> Value {
@@ -2039,7 +2055,7 @@ fn device_name_is_unknown(name: &str, address: &str) -> bool {
         || normalized_name == format!("bluetooth {}", normalized_address.replace(':', "-"))
 }
 
-fn passive_device_search_params() -> BLUETOOTH_DEVICE_SEARCH_PARAMS {
+fn passive_device_search_params(radio: HANDLE) -> BLUETOOTH_DEVICE_SEARCH_PARAMS {
     BLUETOOTH_DEVICE_SEARCH_PARAMS {
         dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
         fReturnAuthenticated: true.into(),
@@ -2048,7 +2064,7 @@ fn passive_device_search_params() -> BLUETOOTH_DEVICE_SEARCH_PARAMS {
         fReturnConnected: true.into(),
         fIssueInquiry: false.into(),
         cTimeoutMultiplier: 2,
-        hRadio: HANDLE::default(),
+        hRadio: radio,
     }
 }
 
@@ -2226,14 +2242,65 @@ fn bytes_param(params: &Value, key: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_new_bind_error, merge_device, next_generation, pairing_status_error,
-        pairing_status_name, passive_device_search_params, supported_pairing_kinds,
-        unpair_status_is_success, valid_pairing_pin,
+        apply_device_snapshot, is_new_bind_error, merge_device, next_generation,
+        pairing_status_error, pairing_status_name, passive_device_search_params,
+        supported_pairing_kinds, unpair_status_is_success, valid_pairing_pin,
     };
     use serde_json::json;
     use windows::Devices::Enumeration::{
         DevicePairingKinds, DevicePairingResultStatus, DeviceUnpairingResultStatus,
     };
+
+    #[test]
+    fn losing_the_radio_stops_discovery_once_without_removing_saved_bonds() {
+        let state = super::WindowsBluetoothState::new();
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.radio_address = "11:22:33:44:55:66".to_owned();
+            inner.discovering = true;
+            inner
+                .devices
+                .insert("bond".into(), json!({"paired": true, "name": "Nocturne"}));
+        }
+        assert_eq!(state.status()["powered"], true);
+        state.update_radio(None).unwrap();
+        state.update_radio(None).unwrap();
+        assert_eq!(
+            state.status(),
+            json!({"powered": false, "address": "", "discovering": false})
+        );
+        let inner = state.inner.lock().unwrap();
+        assert_eq!(inner.route_generation, 1);
+        assert_eq!(inner.discovery_generation, 1);
+        assert_eq!(inner.devices["bond"]["paired"], true);
+    }
+
+    #[test]
+    fn completed_snapshot_forgets_removed_bonds_and_stale_acl_flags() {
+        let mut devices = std::collections::HashMap::new();
+        let mut fresh = Vec::new();
+        for address in ["lost", "visible", "bonded"] {
+            devices.insert(
+                address.to_owned(),
+                json!({
+                    "name": "Nocturne", "paired": true, "trusted": true, "connected": true
+                }),
+            );
+            if address != "lost" {
+                fresh.push(json!({
+                    "address": address, "name": "Unknown Device",
+                    "paired": address == "bonded", "trusted": false, "connected": false
+                }));
+            }
+        }
+        apply_device_snapshot(&mut devices, fresh);
+        assert_eq!(devices["visible"]["paired"], false);
+        assert_eq!(devices["visible"]["name"], "Nocturne");
+        assert_eq!(devices["bonded"]["paired"], true);
+        assert_eq!(devices["bonded"]["connected"], false);
+        assert_eq!(devices["bonded"]["trusted"], false);
+        assert_eq!(devices["lost"]["paired"], false);
+    }
 
     #[test]
     fn device_merge_preserves_classic_name_and_pairing_in_either_order() {
@@ -2264,7 +2331,9 @@ mod tests {
 
     #[test]
     fn passive_snapshots_never_issue_inquiry_or_return_unknown_devices() {
-        let search = passive_device_search_params();
+        let radio = windows::Win32::Foundation::HANDLE(std::ptr::dangling_mut());
+        let search = passive_device_search_params(radio);
+        assert_eq!(search.hRadio, radio);
         assert!(!search.fIssueInquiry.as_bool());
         assert!(!search.fReturnUnknown.as_bool());
         assert!(search.fReturnAuthenticated.as_bool());
